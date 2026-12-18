@@ -106,10 +106,11 @@ impl App {
             self.request_tasks.spawn_playback_resolve(async move {
                 let prepared = tokio::time::timeout(
                     std::time::Duration::from_secs(60),
-                    crate::providers::addons::torrent::prepare_playback_url(
+                    crate::providers::addons::torrent::prepare_stream_url(
                         &source.url,
                         season,
                         episode,
+                        !is_download,
                     ),
                 )
                 .await;
@@ -1015,6 +1016,16 @@ impl App {
                         }
                         if !may_be_handoff && let Some(path) = temporary_subtitle {
                             let _ = std::fs::remove_file(path);
+                        }
+                        if !may_be_handoff
+                            && crate::providers::addons::torrent::is_gateway_stream_url(
+                                &fallback_link,
+                            )
+                        {
+                            tokio::runtime::Handle::current().spawn(async {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                crate::torrent_engine::pause_if_idle().await;
+                            });
                         }
                         sender.send(Action::PlayerExited).ok();
                     });

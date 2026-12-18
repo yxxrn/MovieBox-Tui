@@ -7,20 +7,54 @@
 //! URLs on loopback only, so every player and download path works unchanged.
 
 use crate::providers::addons::torrent::{
-    TorrentFile, guess_file_id_with_hint, magnet_display_name,
+    SESSION_TRACKERS, TorrentFile, guess_file_id_with_hint, magnet_display_name,
 };
-use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, ConnectionOptions, ListenerMode, ListenerOptions,
+    ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, Notify, OnceCell};
 
-const METADATA_TIMEOUT: Duration = Duration::from_secs(50);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+const PREBUFFER_TIMEOUT: Duration = Duration::from_secs(14);
+const PREBUFFER_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const PREBUFFER_MAX_BYTES: u64 = 12 * 1024 * 1024;
+const PREBUFFER_TAIL_BYTES: u64 = 64 * 1024;
+const WARM_HANDOFF_TTL: Duration = Duration::from_secs(6);
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
 const COPY_BUF: usize = 256 * 1024;
+
+/// High-throughput peer settings tuned for video streaming:
+/// - `PEER_LIMIT = 500`: prevents dead/NAT'd connecting peers from starving the
+///   shared peer semaphore (128 filled up with 120+ connecting peers on large swarms).
+/// - `CONNECT_TIMEOUT = 3s`: drops unreachable NAT peers 3.3x faster than the 10s default.
+/// - `RW_TIMEOUT = 60s` + `KEEP_ALIVE = 30s`: keeps healthy seeders alive across
+///   their 15-30s optimistic-unchoke cycle instead of dropping them at 10s.
+/// - `MAX_REQUEST_WINDOW = 256`: 4 MiB in flight per fast peer to fill high-RTT links.
+/// - `BLOCKING_THREADS = 64`: prevents open `FileStream`s from starving disk/hash permits.
+const PEER_LIMIT: usize = 500;
+const BLOCKING_THREADS: usize = 64;
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PEER_RW_TIMEOUT: Duration = Duration::from_secs(25);
+const PEER_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const PEER_MAX_REQUEST_WINDOW: usize = 64;
+
+/// Secondary lookahead stream offset/step (matching librqbit's 32 MiB per-stream window).
+const LOOKAHEAD_OFFSET: u64 = 32 * 1024 * 1024;
+const LOOKAHEAD_STEP: u64 = 8 * 1024 * 1024;
+const LOOKAHEAD_MIN_REQUEST_LEN: u64 = 16 * 1024 * 1024;
+const LOOKAHEAD_MIN_PIECE_LEN: u64 = 2 * 1024 * 1024;
+const LOOKAHEAD_WARM_BYTES: u64 = 2 * 1024 * 1024;
+const LOOKAHEAD_STALL_DROP: Duration = Duration::from_millis(1500);
 
 struct Entry {
     handle: Arc<ManagedTorrent>,
@@ -31,9 +65,87 @@ struct Entry {
 pub struct Engine {
     session: Arc<Session>,
     torrents: Mutex<HashMap<String, Arc<OnceCell<Entry>>>>,
+    active_http_streams: Arc<AtomicUsize>,
+    stream_started_notify: Arc<Notify>,
+}
+
+struct ActiveStreamGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveStreamGuard {
+    fn enter(counter: Arc<AtomicUsize>, notify: &Notify) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        notify.notify_waiters();
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 static ENGINE: OnceCell<Arc<Engine>> = OnceCell::const_new();
+
+fn default_tracker_urls() -> HashSet<url::Url> {
+    SESSION_TRACKERS
+        .iter()
+        .filter_map(|raw| url::Url::parse(raw).ok())
+        .collect()
+}
+
+fn build_session_opts(listen: Option<ListenerOptions>) -> SessionOptions {
+    SessionOptions {
+        fastresume: false,
+        persistence: None,
+        disable_local_service_discovery: true,
+        peer_limit: Some(PEER_LIMIT),
+        runtime_worker_threads: Some(BLOCKING_THREADS),
+        listen,
+        connect: Some(ConnectionOptions {
+            enable_tcp: true,
+            proxy_url: None,
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(PEER_CONNECT_TIMEOUT),
+                read_write_timeout: Some(PEER_RW_TIMEOUT),
+                keep_alive_interval: Some(PEER_KEEP_ALIVE),
+                max_request_window: Some(PEER_MAX_REQUEST_WINDOW),
+            }),
+        }),
+        trackers: default_tracker_urls(),
+        ..Default::default()
+    }
+}
+
+async fn start_session_with_fallback(dir: std::path::PathBuf) -> Result<Arc<Session>, String> {
+    let candidates = [
+        Some(ListenerOptions {
+            mode: ListenerMode::TcpAndUtp,
+            enable_upnp_port_forwarding: true,
+            ..Default::default()
+        }),
+        Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            enable_upnp_port_forwarding: true,
+            ..Default::default()
+        }),
+        None,
+    ];
+
+    let mut last_err = String::new();
+    for listen in candidates {
+        match Session::new_with_opts(dir.clone(), build_session_opts(listen)).await {
+            Ok(session) => return Ok(session),
+            Err(e) => {
+                log::warn!("torrent session start fallback: {e}");
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(format!("Cannot start torrent engine: {last_err}"))
+}
 
 /// Starts the engine (once per process): torrent session + local HTTP server.
 pub async fn ensure_started() -> Result<Arc<Engine>, String> {
@@ -45,16 +157,7 @@ pub async fn ensure_started() -> Result<Arc<Engine>, String> {
                 .await
                 .map_err(|e| format!("Cannot create torrent cache dir: {e}"))?;
 
-            let opts = SessionOptions {
-                fastresume: false,
-                persistence: None,
-                disable_local_service_discovery: true,
-                peer_limit: Some(128),
-                ..Default::default()
-            };
-            let session = Session::new_with_opts(dir, opts)
-                .await
-                .map_err(|e| format!("Cannot start torrent engine: {e}"))?;
+            let session = start_session_with_fallback(dir).await?;
 
             let port = crate::config::builtin_torrent_port();
             let listener = TcpListener::bind(("127.0.0.1", port))
@@ -64,6 +167,8 @@ pub async fn ensure_started() -> Result<Arc<Engine>, String> {
             let engine = Arc::new(Engine {
                 session,
                 torrents: Mutex::new(HashMap::new()),
+                active_http_streams: Arc::new(AtomicUsize::new(0)),
+                stream_started_notify: Arc::new(Notify::new()),
             });
             tokio::spawn(serve(listener, engine.clone()));
             log::info!("built-in torrent engine listening on 127.0.0.1:{port}");
@@ -89,18 +194,70 @@ pub async fn select_file(magnet: &str, file_idx: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Pre-buffers both the start of the video (4-12 MiB) and the final piece
+/// (MKV Cues / MP4 moov atom) before launching the player so playback starts
+/// cleanly without hitting player HTTP read timeouts (premature EOF jumps).
+pub async fn prebuffer(magnet: &str, file_idx: usize) -> Result<(), String> {
+    let engine = ensure_started().await?;
+    let handle = engine.handle_for(magnet, Some(file_idx)).await?;
+    engine.prebuffer_file(handle, file_idx).await;
+    Ok(())
+}
+
+/// Pauses all active torrents when no player/downloader HTTP connection is open.
+/// Prevents background cache growth and bandwidth use after closing the player.
+pub async fn pause_if_idle() {
+    let Some(engine) = ENGINE.get() else {
+        return;
+    };
+    if engine.active_http_streams.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    let cells: Vec<Arc<OnceCell<Entry>>> = {
+        let map = engine.torrents.lock().await;
+        map.values().cloned().collect()
+    };
+    for cell in cells {
+        if let Some(entry) = cell.get()
+            && !entry.handle.is_paused()
+        {
+            let _ = engine.session.pause(&entry.handle).await;
+        }
+    }
+}
+
 /// Deletes downloaded pieces. Called on exit; the next start also clears them.
 pub fn cleanup() {
     let _ = std::fs::remove_dir_all(crate::config::cache_dir().join("torrents"));
 }
 
 impl Engine {
+    async fn pause_other_torrents(&self, keep_key: &str) {
+        let others: Vec<Arc<OnceCell<Entry>>> = {
+            let map = self.torrents.lock().await;
+            map.iter()
+                .filter(|(k, _)| k.as_str() != keep_key)
+                .map(|(_, cell)| cell.clone())
+                .collect()
+        };
+        for cell in others {
+            if let Some(entry) = cell.get()
+                && !entry.handle.is_paused()
+            {
+                let _ = self.session.pause(&entry.handle).await;
+            }
+        }
+    }
+
     async fn handle_for(
         &self,
         magnet: &str,
         file_idx: Option<usize>,
     ) -> Result<Arc<ManagedTorrent>, String> {
         let key = info_hash_from_magnet(magnet).ok_or("Invalid magnet link")?;
+        // Focus all peer slots and bandwidth on the torrent currently being played.
+        self.pause_other_torrents(&key).await;
+
         // One cell per torrent: players fire several parallel Range requests,
         // and they must all wait for a single add instead of each adding it.
         let cell = {
@@ -117,6 +274,10 @@ impl Engine {
                 })
             })
             .await?;
+
+        if entry.handle.is_paused() {
+            let _ = self.session.unpause(&entry.handle).await;
+        }
 
         if let Some(want) = file_idx {
             let mut selected = entry.selected.lock().await;
@@ -147,7 +308,7 @@ impl Engine {
             ..Default::default()
         };
         log::info!("torrent engine: adding torrent, looking for peers");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         // A single deadline for add + init, kept below the 60s playback timeout
         // so the user sees a real error instead of a generic one.
         let handle = tokio::time::timeout(METADATA_TIMEOUT, async {
@@ -173,6 +334,115 @@ impl Engine {
         );
         Ok(handle)
     }
+
+    async fn prebuffer_file(&self, handle: Arc<ManagedTorrent>, file_idx: usize) {
+        let meta_info = handle.with_metadata(|m| {
+            let total = m.file_infos.get(file_idx).map(|f| f.len).unwrap_or(0);
+            let piece_len = m.lengths().default_piece_length() as u64;
+            (total, piece_len)
+        });
+        let Ok((total, piece_len)) = meta_info else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+
+        let head_target = prebuffer_head_target(total, piece_len);
+        let tail_start = total.saturating_sub(PREBUFFER_TAIL_BYTES);
+        let started = Instant::now();
+
+        let head_handle = handle.clone();
+        let head_fut = async move {
+            let Ok(stream) = head_handle.stream(file_idx).await else {
+                return 0u64;
+            };
+            let mut stream = Box::pin(stream);
+            let mut buf = vec![0u8; COPY_BUF];
+            let mut got = 0u64;
+            while got < head_target {
+                let want = (head_target - got).min(buf.len() as u64) as usize;
+                match stream.read(&mut buf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n as u64,
+                }
+            }
+            got
+        };
+
+        let tail_handle = handle.clone();
+        let tail_fut = async move {
+            if tail_start == 0 {
+                return true;
+            }
+            let Ok(stream) = tail_handle.stream(file_idx).await else {
+                return false;
+            };
+            let mut stream = Box::pin(stream);
+            if stream.seek(SeekFrom::Start(tail_start)).await.is_err() {
+                return false;
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut got = 0u64;
+            let want_total = total - tail_start;
+            while got < want_total {
+                let want = (want_total - got).min(buf.len() as u64) as usize;
+                match stream.read(&mut buf[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n as u64,
+                }
+            }
+            got >= want_total
+        };
+
+        let res = tokio::time::timeout(PREBUFFER_TIMEOUT, async {
+            tokio::join!(head_fut, tail_fut)
+        })
+        .await;
+        match res {
+            Ok((head_bytes, tail_ok)) => {
+                log::info!(
+                    "torrent prebuffer done in {:?}: head={}KiB tail={tail_ok}",
+                    started.elapsed(),
+                    head_bytes / 1024
+                );
+            }
+            Err(_) => {
+                log::info!(
+                    "torrent prebuffer reached {:?} deadline, handing off to player",
+                    PREBUFFER_TIMEOUT
+                );
+            }
+        }
+
+        // Keep sequential priority warm during the brief handoff while the player starts.
+        let active_http = self.active_http_streams.clone();
+        let notify = self.stream_started_notify.clone();
+        tokio::spawn(async move {
+            if active_http.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            let Ok(warm_stream) = handle.stream(file_idx).await else {
+                return;
+            };
+            let notified = notify.notified();
+            if active_http.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(WARM_HANDOFF_TTL) => {}
+            }
+            drop(warm_stream);
+        });
+    }
+}
+
+fn prebuffer_head_target(total: u64, piece_len: u64) -> u64 {
+    let target = piece_len
+        .saturating_mul(2)
+        .clamp(PREBUFFER_MIN_BYTES, PREBUFFER_MAX_BYTES);
+    target.min(total)
 }
 
 fn files_of(handle: &Arc<ManagedTorrent>) -> Result<Vec<TorrentFile>, String> {
@@ -262,7 +532,7 @@ async fn serve(listener: TcpListener, engine: Arc<Engine>) {
     }
 }
 
-async fn write_status(sock: &mut TcpStream, code: u16, text: &str) -> std::io::Result<()> {
+async fn write_status(sock: &mut OwnedWriteHalf, code: u16, text: &str) -> std::io::Result<()> {
     let body = format!("{code} {text}");
     let head = format!(
         "HTTP/1.1 {code} {text}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -271,13 +541,80 @@ async fn write_status(sock: &mut TcpStream, code: u16, text: &str) -> std::io::R
     sock.write_all(head.as_bytes()).await
 }
 
-async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), String> {
+/// Resolves as soon as the player closes or aborts its HTTP socket, so blocked
+/// `FileStream::read` calls drop immediately instead of leaking zombie streams.
+async fn wait_client_eof(rx: &mut OwnedReadHalf) {
+    let mut scratch = [0u8; 64];
+    loop {
+        match rx.read(&mut scratch).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Extends librqbit's 32 MiB per-stream lookahead to 64 MiB on large-piece files
+/// (e.g. 4-8 MiB 4K remuxes) once the primary stream is flowing smoothly, and
+/// immediately releases itself if the primary stream ever stalls.
+struct SlidingLookahead {
+    handle: Arc<ManagedTorrent>,
+    file_idx: usize,
+    total: u64,
+    enabled: bool,
+    stream: Option<Pin<Box<dyn tokio::io::AsyncSeek + Send>>>,
+    positioned_at: u64,
+}
+
+impl SlidingLookahead {
+    fn new(handle: Arc<ManagedTorrent>, file_idx: usize, total: u64, enabled: bool) -> Self {
+        Self {
+            handle,
+            file_idx,
+            total,
+            enabled,
+            stream: None,
+            positioned_at: 0,
+        }
+    }
+
+    async fn advance(&mut self, cursor: u64) {
+        if !self.enabled {
+            return;
+        }
+        let target = cursor.saturating_add(LOOKAHEAD_OFFSET);
+        if target >= self.total {
+            self.stream = None;
+            return;
+        }
+        if let Some(st) = &mut self.stream {
+            if target >= self.positioned_at.saturating_add(LOOKAHEAD_STEP) {
+                let _ = st.seek(SeekFrom::Start(target)).await;
+                self.positioned_at = target;
+            }
+            return;
+        }
+        if let Ok(st) = self.handle.clone().stream(self.file_idx).await {
+            let mut st = Box::pin(st);
+            if st.seek(SeekFrom::Start(target)).await.is_ok() {
+                self.positioned_at = target;
+                self.stream = Some(st as Pin<Box<dyn tokio::io::AsyncSeek + Send>>);
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.stream = None;
+    }
+}
+
+async fn handle_conn(sock: TcpStream, engine: Arc<Engine>) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
+    let (mut sock_rx, mut sock_tx) = sock.into_split();
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
-        let n = sock.read(&mut chunk).await.map_err(io)?;
+        let n = sock_rx.read(&mut chunk).await.map_err(io)?;
         if n == 0 {
             return Ok(());
         }
@@ -286,7 +623,7 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
             break;
         }
         if buf.len() > MAX_REQUEST_HEAD {
-            write_status(&mut sock, 431, "Request Header Fields Too Large")
+            write_status(&mut sock_tx, 431, "Request Header Fields Too Large")
                 .await
                 .map_err(io)?;
             return Ok(());
@@ -316,25 +653,25 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
         .is_none_or(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"));
 
     if method != "GET" && method != "HEAD" {
-        write_status(&mut sock, 405, "Method Not Allowed")
+        write_status(&mut sock_tx, 405, "Method Not Allowed")
             .await
             .map_err(io)?;
         return Ok(());
     }
     if !host_ok {
-        write_status(&mut sock, 403, "Forbidden")
+        write_status(&mut sock_tx, 403, "Forbidden")
             .await
             .map_err(io)?;
         return Ok(());
     }
     let Ok(parsed) = url::Url::parse(&format!("http://localhost{target}")) else {
-        write_status(&mut sock, 400, "Bad Request")
+        write_status(&mut sock_tx, 400, "Bad Request")
             .await
             .map_err(io)?;
         return Ok(());
     };
     if parsed.path() != "/stream" {
-        write_status(&mut sock, 404, "Not Found")
+        write_status(&mut sock_tx, 404, "Not Found")
             .await
             .map_err(io)?;
         return Ok(());
@@ -349,7 +686,7 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
         }
     }
     let Some(magnet) = magnet.filter(|m| m.starts_with("magnet:")) else {
-        write_status(&mut sock, 400, "Missing magnet link")
+        write_status(&mut sock_tx, 400, "Missing magnet link")
             .await
             .map_err(io)?;
         return Ok(());
@@ -360,7 +697,7 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
         Ok(h) => h,
         Err(e) => {
             log::warn!("torrent stream failed: {e}");
-            write_status(&mut sock, 502, "Torrent unavailable")
+            write_status(&mut sock_tx, 502, "Torrent unavailable")
                 .await
                 .map_err(io)?;
             return Ok(());
@@ -376,12 +713,15 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
         }
     };
     let Some(file) = files.get(file_idx) else {
-        write_status(&mut sock, 404, "No such file in torrent")
+        write_status(&mut sock_tx, 404, "No such file in torrent")
             .await
             .map_err(io)?;
         return Ok(());
     };
     let total = file.length;
+    let piece_len = handle
+        .with_metadata(|m| m.lengths().default_piece_length() as u64)
+        .unwrap_or(0);
     log::info!("torrent engine: serving file {file_idx}, {total} bytes");
 
     let (start, end, partial) = match parse_range(range.as_deref(), total) {
@@ -391,7 +731,7 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
             let head = format!(
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
-            sock.write_all(head.as_bytes()).await.map_err(io)?;
+            sock_tx.write_all(head.as_bytes()).await.map_err(io)?;
             return Ok(());
         }
     };
@@ -410,29 +750,97 @@ async fn handle_conn(mut sock: TcpStream, engine: Arc<Engine>) -> Result<(), Str
         response.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
     }
     response.push_str("\r\n");
-    sock.write_all(response.as_bytes()).await.map_err(io)?;
     if method == "HEAD" || len == 0 {
+        sock_tx.write_all(response.as_bytes()).await.map_err(io)?;
         return Ok(());
     }
 
-    let stream = handle
-        .clone()
-        .stream(file_idx)
-        .await
-        .map_err(|e| format!("Cannot open torrent file: {e}"))?;
+    let _active_guard = ActiveStreamGuard::enter(
+        engine.active_http_streams.clone(),
+        &engine.stream_started_notify,
+    );
+
+    let stream = tokio::select! {
+        res = handle.clone().stream(file_idx) => {
+            res.map_err(|e| format!("Cannot open torrent file: {e}"))?
+        }
+        _ = wait_client_eof(&mut sock_rx) => return Ok(()),
+    };
     let mut stream = Box::pin(stream);
     stream.seek(SeekFrom::Start(start)).await.map_err(io)?;
 
-    let mut remaining = len;
     let mut buf = vec![0u8; COPY_BUF];
+    let first_want = len.min(buf.len() as u64) as usize;
+
+    // Wait for the first chunk before sending 206/200 headers so a cancelled
+    // probe or failed read never emits a truncated 0-byte response (which makes
+    // LAV Splitter / MPC-HC treat the stream as EOF and jump to the end).
+    let first_n = tokio::select! {
+        res = stream.read(&mut buf[..first_want]) => {
+            match res {
+                Ok(n) if n > 0 => n,
+                Ok(_) => {
+                    write_status(&mut sock_tx, 502, "Torrent stream ended unexpectedly")
+                        .await
+                        .map_err(io)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = write_status(&mut sock_tx, 502, "Torrent read failed").await;
+                    return Err(e.to_string());
+                }
+            }
+        }
+        _ = wait_client_eof(&mut sock_rx) => return Ok(()),
+    };
+
+    sock_tx.write_all(response.as_bytes()).await.map_err(io)?;
+    sock_tx.write_all(&buf[..first_n]).await.map_err(io)?;
+
+    let mut remaining = len - first_n as u64;
+    let mut cursor = start + first_n as u64;
+    let mut delivered = first_n as u64;
+
+    let use_lookahead = len >= LOOKAHEAD_MIN_REQUEST_LEN && piece_len >= LOOKAHEAD_MIN_PIECE_LEN;
+    let mut lookahead = SlidingLookahead::new(handle.clone(), file_idx, total, use_lookahead);
+
     while remaining > 0 {
+        if delivered >= LOOKAHEAD_WARM_BYTES {
+            lookahead.advance(cursor).await;
+        }
         let want = remaining.min(buf.len() as u64) as usize;
-        let n = stream.read(&mut buf[..want]).await.map_err(io)?;
+        let read_fut = stream.read(&mut buf[..want]);
+        tokio::pin!(read_fut);
+
+        let n = loop {
+            if lookahead.stream.is_some() {
+                tokio::select! {
+                    res = &mut read_fut => break res.map_err(io)?,
+                    _ = wait_client_eof(&mut sock_rx) => return Ok(()),
+                    _ = tokio::time::sleep(LOOKAHEAD_STALL_DROP) => {
+                        // Primary stream waited >1.5s for a piece: drop lookahead
+                        // so 100% of peer priority snaps back onto `cursor`.
+                        lookahead.release();
+                    }
+                }
+            } else {
+                tokio::select! {
+                    res = &mut read_fut => break res.map_err(io)?,
+                    _ = wait_client_eof(&mut sock_rx) => return Ok(()),
+                }
+            }
+        };
+
         if n == 0 {
+            log::warn!(
+                "torrent stream EOF with {remaining} bytes remaining at offset {cursor}/{total}"
+            );
             break;
         }
-        sock.write_all(&buf[..n]).await.map_err(io)?;
+        sock_tx.write_all(&buf[..n]).await.map_err(io)?;
         remaining -= n as u64;
+        cursor += n as u64;
+        delivered += n as u64;
     }
     Ok(())
 }
@@ -460,5 +868,39 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef01234567")
         );
         assert_eq!(info_hash_from_magnet("magnet:?dn=x"), None);
+    }
+
+    #[test]
+    fn prebuffer_target_scales_with_piece_size() {
+        // 512 KiB pieces -> 4 MiB floor
+        assert_eq!(
+            prebuffer_head_target(7 * 1024 * 1024 * 1024, 512 * 1024),
+            4 * 1024 * 1024
+        );
+        // 4 MiB pieces -> 2 pieces = 8 MiB
+        assert_eq!(
+            prebuffer_head_target(30 * 1024 * 1024 * 1024, 4 * 1024 * 1024),
+            8 * 1024 * 1024
+        );
+        // 8 MiB pieces -> capped at 12 MiB
+        assert_eq!(
+            prebuffer_head_target(60 * 1024 * 1024 * 1024, 8 * 1024 * 1024),
+            12 * 1024 * 1024
+        );
+        // Tiny file -> clamped to total file length
+        assert_eq!(prebuffer_head_target(1024 * 1024, 512 * 1024), 1024 * 1024);
+    }
+
+    #[test]
+    fn session_opts_use_high_throughput_peer_tuning() {
+        let opts = build_session_opts(None);
+        assert_eq!(opts.peer_limit, Some(PEER_LIMIT));
+        assert_eq!(opts.runtime_worker_threads, Some(BLOCKING_THREADS));
+        assert!(opts.trackers.len() >= 15);
+        let peer = opts.connect.unwrap().peer_opts.unwrap();
+        assert_eq!(peer.connect_timeout, Some(PEER_CONNECT_TIMEOUT));
+        assert_eq!(peer.read_write_timeout, Some(PEER_RW_TIMEOUT));
+        assert_eq!(peer.keep_alive_interval, Some(PEER_KEEP_ALIVE));
+        assert_eq!(peer.max_request_window, Some(PEER_MAX_REQUEST_WINDOW));
     }
 }

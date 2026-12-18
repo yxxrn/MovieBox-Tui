@@ -14,9 +14,35 @@ pub const DEFAULT_TRACKERS: &[&str] = &[
     "udp://exodus.desync.com:6969/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://open.tracker.cl:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+];
+
+/// Extended public tracker pool injected at the `librqbit` session level so
+/// every torrent discovers peers quickly without bloating player HTTP URLs.
+pub const SESSION_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
     "udp://tracker.qu.ax:6969/announce",
     "udp://tracker.tiny-vps.com:6969/announce",
     "https://tracker.tamersunion.org:443/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "http://tracker.gbitt.info:80/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "udp://tracker.tryhackx.org:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "http://tracker.dler.org:6969/announce",
+    "udp://tracker.filemail.com:6969/announce",
+    "udp://p4p.arenabg.com:1337/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://opentracker.io:6969/announce",
+    "udp://tracker.srv00.com:6969/announce",
 ];
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -250,27 +276,46 @@ pub async fn prepare_playback_url(
     season: Option<usize>,
     episode: Option<usize>,
 ) -> Result<String, String> {
+    prepare_stream_url(url, season, episode, true).await
+}
+
+/// Prepares a built-in torrent stream URL for either live playback
+/// (`prebuffer = true`, which warms head + tail pieces before launching the
+/// player) or file download (`prebuffer = false`).
+pub async fn prepare_stream_url(
+    url: &str,
+    season: Option<usize>,
+    episode: Option<usize>,
+    prebuffer: bool,
+) -> Result<String, String> {
     let Some(link) = parse_gateway_url(url) else {
         return Ok(url.to_string());
     };
-    log::info!("torrent: preparing playback");
+    log::info!("torrent: preparing stream (prebuffer={prebuffer})");
 
     let files = crate::torrent_engine::prepare(&link.magnet, link.file_idx).await?;
-    if link.file_idx.is_some() {
-        return Ok(url.to_string());
+    let (chosen_idx, final_url) = if let Some(idx) = link.file_idx {
+        (idx, url.to_string())
+    } else {
+        let hint = magnet_display_name(&link.magnet);
+        let id = guess_file_id_with_hint(&files, hint.as_deref(), season, episode)
+            .ok_or_else(|| "No video file found in this torrent".to_string())?;
+        let chosen_idx = id.saturating_sub(1);
+        let _ = crate::torrent_engine::select_file(&link.magnet, chosen_idx).await;
+        let built = torrent_gateway_url(
+            &crate::config::torrent_engine_base(),
+            &link.magnet,
+            Some(chosen_idx),
+        )
+        .ok_or_else(|| "Could not build torrent stream URL".to_string())?;
+        (chosen_idx, built)
+    };
+
+    if prebuffer {
+        let _ = crate::torrent_engine::prebuffer(&link.magnet, chosen_idx).await;
     }
 
-    let hint = magnet_display_name(&link.magnet);
-    let id = guess_file_id_with_hint(&files, hint.as_deref(), season, episode)
-        .ok_or_else(|| "No video file found in this torrent".to_string())?;
-    let chosen_idx = id.saturating_sub(1);
-    let _ = crate::torrent_engine::select_file(&link.magnet, chosen_idx).await;
-    torrent_gateway_url(
-        &crate::config::torrent_engine_base(),
-        &link.magnet,
-        Some(chosen_idx),
-    )
-    .ok_or_else(|| "Could not build torrent stream URL".to_string())
+    Ok(final_url)
 }
 
 #[cfg(test)]
