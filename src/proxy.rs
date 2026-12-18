@@ -14,14 +14,32 @@ const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
 const CHUNK_IDLE_TIMEOUT_SECS: u64 = 60;
 const WATCHDOG_IDLE_SECS: u64 = 600;
 const DASH_RANGE_CHUNK_BYTES: usize = 95 * 1024;
-const MAX_CACHED_SEGMENTS: usize = 24;
+const MAX_CACHED_SEGMENTS: usize = 48;
 const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FULL_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
-const PREFETCH_LOOKAHEAD: u32 = 3;
-const DIRECT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const DIRECT_CACHE_MAX_CHUNKS: usize = 8192;
-const DIRECT_CACHE_PIN_HEAD_BYTES: u64 = 256 * 1024;
-const DIRECT_CACHE_PIN_TAIL_BYTES: u64 = 512 * 1024;
+const PREFETCH_LOOKAHEAD: u32 = 6;
+const HLS_PREFETCH_LOOKAHEAD: usize = 6;
+const HLS_STARTUP_PREFETCH: usize = 4;
+#[cfg(target_os = "android")]
+const DIRECT_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const DIRECT_CACHE_MAX_BYTES: usize = 160 * 1024 * 1024;
+const DIRECT_CACHE_MAX_CHUNKS: usize = 16_384;
+const DIRECT_CACHE_MAX_SINGLE_CHUNK: usize = 4 * 1024 * 1024;
+const DIRECT_CACHE_PIN_HEAD_BYTES: u64 = 512 * 1024;
+const DIRECT_CACHE_PIN_TAIL_BYTES: u64 = 1024 * 1024;
+const READAHEAD_MIN_FILE_SIZE: u64 = 4 * 1024 * 1024;
+const READAHEAD_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(target_os = "android")]
+const READAHEAD_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const READAHEAD_WINDOW_BYTES: u64 = 128 * 1024 * 1024;
+const READAHEAD_BEHIND_KEEP_BYTES: u64 = 16 * 1024 * 1024;
+const READAHEAD_COALESCE_LEADING_BYTES: usize = 64 * 1024;
+const READAHEAD_COALESCE_BACKGROUND_BYTES: usize = 512 * 1024;
+const READAHEAD_TAIL_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+const READAHEAD_SMALL_RANGE_PROBE_BYTES: u64 = 2 * 1024 * 1024;
+const LOCAL_WRITER_CAPACITY: usize = 512 * 1024;
 
 type CachedSegment = (String, String, Arc<[u8]>);
 type CachedManifest = (String, Arc<[u8]>);
@@ -88,14 +106,23 @@ struct DirectRangeState {
     content_type: String,
     total_size: u64,
     accepts_ranges: bool,
+    read_cursor: u64,
     chunks: std::collections::BTreeMap<u64, Arc<[u8]>>,
-    order: std::collections::VecDeque<u64>,
     cached_bytes: usize,
 }
 
-#[derive(Default)]
 struct DirectRangeCache {
     state: Mutex<DirectRangeState>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for DirectRangeCache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(DirectRangeState::default()),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 struct DirectCacheHit {
@@ -112,78 +139,182 @@ impl DirectRangeCache {
         if total_size == 0 {
             return;
         }
-        let Ok(mut st) = self.state.lock() else {
-            return;
-        };
-        if st.url != url {
-            st.url = url.to_string();
-            st.content_type = content_type.to_string();
-            st.total_size = total_size;
-            st.accepts_ranges = accepts_ranges;
-            st.chunks.clear();
-            st.order.clear();
-            st.cached_bytes = 0;
-        } else {
-            if !content_type.is_empty() {
+        {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            if st.url != url {
+                st.url = url.to_string();
                 st.content_type = content_type.to_string();
+                st.total_size = total_size;
+                st.accepts_ranges = accepts_ranges;
+                st.read_cursor = 0;
+                st.chunks.clear();
+                st.cached_bytes = 0;
+            } else {
+                if !content_type.is_empty() {
+                    st.content_type = content_type.to_string();
+                }
+                st.total_size = total_size;
+                st.accepts_ranges |= accepts_ranges;
             }
-            st.total_size = total_size;
-            st.accepts_ranges |= accepts_ranges;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn meta(&self, url: &str) -> Option<(String, u64, bool)> {
+        let st = self.state.lock().ok()?;
+        if st.url == url && st.total_size > 0 {
+            Some((st.content_type.clone(), st.total_size, st.accepts_ranges))
+        } else {
+            None
         }
     }
 
-    fn insert(&self, url: &str, offset: u64, data: &[u8]) {
-        if data.is_empty() || data.len() > 2 * 1024 * 1024 {
-            return;
+    fn set_read_cursor(&self, url: &str, cursor: u64) {
+        if let Ok(mut st) = self.state.lock()
+            && st.url == url
+        {
+            st.read_cursor = cursor;
         }
-        let Ok(mut st) = self.state.lock() else {
-            return;
+    }
+
+    fn contiguous_end_from(&self, url: &str, start: u64, limit_excl: u64) -> u64 {
+        let Ok(st) = self.state.lock() else {
+            return start;
         };
         if st.url != url || st.total_size == 0 {
-            return;
+            return start;
         }
-        let end_exclusive = offset.saturating_add(data.len() as u64);
-        if let Some((&prev_start, prev)) = st.chunks.range(..=offset).next_back()
-            && prev_start.saturating_add(prev.len() as u64) >= end_exclusive
-        {
-            return;
-        }
-        // Maintain strictly increasing right endpoints so \`range(..=cursor).next_back()\`
-        // always yields the furthest-reaching entry covering \`cursor\`.
-        let dominated: Vec<u64> = st
-            .chunks
-            .range(offset..end_exclusive)
-            .filter(|&(&s, b)| s.saturating_add(b.len() as u64) <= end_exclusive)
-            .map(|(&s, _)| s)
-            .collect();
-        for key in dominated {
-            if let Some(removed) = st.chunks.remove(&key) {
-                st.cached_bytes = st.cached_bytes.saturating_sub(removed.len());
-            }
-        }
-        st.chunks.insert(offset, Arc::from(data));
-        st.order.push_back(offset);
-        st.cached_bytes = st.cached_bytes.saturating_add(data.len());
-
-        let tail_pin = st.total_size.saturating_sub(DIRECT_CACHE_PIN_TAIL_BYTES);
-        let mut scanned = 0usize;
-        while (st.cached_bytes > DIRECT_CACHE_MAX_BYTES
-            || st.chunks.len() > DIRECT_CACHE_MAX_CHUNKS)
-            && scanned < st.order.len()
-        {
-            scanned += 1;
-            let Some(cand) = st.order.pop_front() else {
+        let cap = limit_excl.min(st.total_size);
+        let mut cursor = start;
+        while cursor < cap {
+            let Some((&chunk_start, buf)) = st.chunks.range(..=cursor).next_back() else {
                 break;
             };
-            let pinned = cand < DIRECT_CACHE_PIN_HEAD_BYTES || cand >= tail_pin;
-            if pinned && st.cached_bytes <= DIRECT_CACHE_MAX_BYTES + 2 * 1024 * 1024 {
-                st.order.push_back(cand);
-                continue;
+            let chunk_end_excl = chunk_start.saturating_add(buf.len() as u64);
+            if cursor >= chunk_end_excl {
+                break;
             }
-            if let Some(removed) = st.chunks.remove(&cand) {
-                st.cached_bytes = st.cached_bytes.saturating_sub(removed.len());
+            cursor = chunk_end_excl.min(cap);
+        }
+        cursor
+    }
+
+    fn next_cached_start_after(&self, url: &str, start: u64, limit_excl: u64) -> Option<u64> {
+        let st = self.state.lock().ok()?;
+        if st.url != url {
+            return None;
+        }
+        st.chunks
+            .range((
+                std::ops::Bound::Excluded(start),
+                std::ops::Bound::Excluded(limit_excl),
+            ))
+            .next()
+            .map(|(&s, _)| s)
+    }
+
+    fn insert(&self, url: &str, offset: u64, data: &[u8]) {
+        if data.is_empty() || data.len() > DIRECT_CACHE_MAX_SINGLE_CHUNK {
+            return;
+        }
+        self.insert_arc(url, offset, Arc::from(data));
+    }
+
+    fn insert_arc(&self, url: &str, offset: u64, data: Arc<[u8]>) {
+        if data.is_empty() || data.len() > DIRECT_CACHE_MAX_SINGLE_CHUNK {
+            return;
+        }
+        {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            if st.url != url || st.total_size == 0 {
+                return;
+            }
+            let end_exclusive = offset.saturating_add(data.len() as u64);
+            if let Some((&prev_start, prev)) = st.chunks.range(..=offset).next_back()
+                && prev_start.saturating_add(prev.len() as u64) >= end_exclusive
+            {
+                return;
+            }
+            // Maintain strictly increasing right endpoints so range(..=cursor).next_back()
+            // always yields the furthest-reaching entry covering cursor.
+            let dominated: Vec<u64> = st
+                .chunks
+                .range(offset..end_exclusive)
+                .filter(|&(&s, b)| s.saturating_add(b.len() as u64) <= end_exclusive)
+                .map(|(&s, _)| s)
+                .collect();
+            for key in dominated {
+                if let Some(removed) = st.chunks.remove(&key) {
+                    st.cached_bytes = st.cached_bytes.saturating_sub(removed.len());
+                }
+            }
+            let added = data.len();
+            st.chunks.insert(offset, data);
+            st.cached_bytes = st.cached_bytes.saturating_add(added);
+
+            // Cursor-aware eviction: keep head/tail pins and [cursor - 16 MiB .. cursor + window],
+            // evicting played data behind cursor first, then stale seek remnants furthest away.
+            let tail_pin = st.total_size.saturating_sub(DIRECT_CACHE_PIN_TAIL_BYTES);
+            let keep_behind = st.read_cursor.saturating_sub(READAHEAD_BEHIND_KEEP_BYTES);
+            let protect_ahead_end = st.read_cursor.saturating_add(16 * 1024 * 1024);
+            let window_end = st.read_cursor.saturating_add(READAHEAD_WINDOW_BYTES);
+
+            while st.cached_bytes > DIRECT_CACHE_MAX_BYTES
+                || st.chunks.len() > DIRECT_CACHE_MAX_CHUNKS
+            {
+                let allow_pin_evict = st.cached_bytes > DIRECT_CACHE_MAX_BYTES + 4 * 1024 * 1024;
+                let mut victim: Option<u64> = None;
+
+                // 1. Oldest played chunk behind (cursor - 16 MiB)
+                for (&s, b) in st.chunks.range(..keep_behind) {
+                    let e = s.saturating_add(b.len() as u64);
+                    let pinned = s < DIRECT_CACHE_PIN_HEAD_BYTES || e > tail_pin;
+                    if !pinned || allow_pin_evict {
+                        victim = Some(s);
+                        break;
+                    }
+                }
+                // 2. Furthest chunk beyond (cursor + read-ahead window)
+                if victim.is_none() {
+                    for (&s, b) in st.chunks.range(window_end..).rev() {
+                        let e = s.saturating_add(b.len() as u64);
+                        let pinned = s < DIRECT_CACHE_PIN_HEAD_BYTES || e > tail_pin;
+                        if !pinned || allow_pin_evict {
+                            victim = Some(s);
+                            break;
+                        }
+                    }
+                }
+                // 3. Fallback: furthest chunk outside [cursor .. cursor + 16 MiB]
+                if victim.is_none() {
+                    let cur = st.read_cursor;
+                    victim = st
+                        .chunks
+                        .iter()
+                        .filter(|&(&s, b)| {
+                            let e = s.saturating_add(b.len() as u64);
+                            let in_hot = e > cur && s < protect_ahead_end;
+                            let pinned = s < DIRECT_CACHE_PIN_HEAD_BYTES || e > tail_pin;
+                            !in_hot && (!pinned || allow_pin_evict)
+                        })
+                        .max_by_key(|&(&s, _)| s.abs_diff(cur))
+                        .map(|(&s, _)| s);
+                }
+                let Some(key) = victim else {
+                    break;
+                };
+                if let Some(removed) = st.chunks.remove(&key) {
+                    st.cached_bytes = st.cached_bytes.saturating_sub(removed.len());
+                } else {
+                    break;
+                }
             }
         }
+        self.notify.notify_waiters();
     }
 
     fn read_contiguous(
@@ -241,18 +372,21 @@ impl DirectRangeCache {
 struct RateGuard {
     handshake_gate: tokio::sync::Mutex<Option<Instant>>,
     throttle_state: Mutex<ThrottleState>,
+    rate_limit_events: AtomicUsize,
 }
 
 #[derive(Default)]
 struct ThrottleState {
     throttled_until: Option<Instant>,
     next_budget_at: Option<Instant>,
+    hits_in_window: u32,
 }
 
-const THROTTLE_WINDOW_SECS: u64 = 45;
-const THROTTLED_BYTES_PER_SEC: u64 = 3_500_000; // ~28 Mbps: smooth 4K HEVC/1080p without triggering CDN 429
-const RATE_SENSITIVE_HANDSHAKE_GAP_MS: u64 = 120;
-const THROTTLED_HANDSHAKE_GAP_MS: u64 = 280;
+const THROTTLE_WINDOW_SECS: u64 = 40;
+const THROTTLED_BYTES_PER_SEC_LIGHT: u64 = 8_000_000; // ~64 Mbps after 1st 429 (safe for 4K DV/HDR)
+const THROTTLED_BYTES_PER_SEC_STRICT: u64 = 3_800_000; // ~30 Mbps on repeated 429s
+const RATE_SENSITIVE_HANDSHAKE_GAP_MS: u64 = 60;
+const THROTTLED_HANDSHAKE_GAP_MS: u64 = 250;
 
 impl RateGuard {
     fn is_rate_sensitive_url(url: &str) -> bool {
@@ -260,15 +394,24 @@ impl RateGuard {
         lower.contains("r2.cloudflarestorage.com")
             || lower.contains(".workers.dev")
             || lower.contains("googleusercontent.com")
-            || lower.contains("pixeldrain.")
             || lower.contains("hubcloud.")
     }
 
     fn note_rate_limited(&self) {
+        self.rate_limit_events.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut st) = self.throttle_state.lock() {
-            let until = Instant::now() + Duration::from_secs(THROTTLE_WINDOW_SECS);
-            st.throttled_until = Some(until);
+            let now = Instant::now();
+            if st.throttled_until.is_some_and(|u| now < u) {
+                st.hits_in_window = st.hits_in_window.saturating_add(1);
+            } else {
+                st.hits_in_window = 1;
+            }
+            st.throttled_until = Some(now + Duration::from_secs(THROTTLE_WINDOW_SECS));
         }
+    }
+
+    fn rate_limited_count(&self) -> usize {
+        self.rate_limit_events.load(Ordering::Relaxed)
     }
 
     fn is_throttled(&self) -> bool {
@@ -311,12 +454,18 @@ impl RateGuard {
             if !st.throttled_until.is_some_and(|until| now < until) {
                 st.throttled_until = None;
                 st.next_budget_at = None;
+                st.hits_in_window = 0;
                 return;
             }
+            let cap = if st.hits_in_window <= 1 {
+                THROTTLED_BYTES_PER_SEC_LIGHT
+            } else {
+                THROTTLED_BYTES_PER_SEC_STRICT
+            };
             let chunk_dur = Duration::from_nanos(
                 (len as u64)
                     .saturating_mul(1_000_000_000)
-                    .saturating_div(THROTTLED_BYTES_PER_SEC)
+                    .saturating_div(cap)
                     .max(1),
             );
             let start = st.next_budget_at.map_or(now, |t| t.max(now));
@@ -332,9 +481,589 @@ impl RateGuard {
     }
 }
 
-struct WarmReady {
-    res: reqwest::Response,
-    stream_offset: u64,
+/// Ordered HLS media playlists seen by the proxy so the segment handler can
+/// prefetch upcoming segments concurrently even when segment URLs are opaque hashes.
+#[derive(Default)]
+struct HlsPlaylistTracker {
+    playlists: Mutex<std::collections::VecDeque<Vec<String>>>,
+}
+
+impl HlsPlaylistTracker {
+    fn record_segments(&self, segments: Vec<String>) {
+        if segments.is_empty() {
+            return;
+        }
+        let Ok(mut lock) = self.playlists.lock() else {
+            return;
+        };
+        if let Some(existing) = lock.iter_mut().find(|p| p.first() == segments.first()) {
+            *existing = segments;
+            return;
+        }
+        if lock.len() >= 4 {
+            lock.pop_front();
+        }
+        lock.push_back(segments);
+    }
+
+    fn lookup_and_next(&self, url: &str, count: usize) -> Option<Vec<String>> {
+        let lock = self.playlists.lock().ok()?;
+        for list in lock.iter().rev() {
+            if let Some(idx) = list.iter().position(|u| u == url) {
+                let end = (idx + 1 + count).min(list.len());
+                return Some(list[idx + 1..end].to_vec());
+            }
+        }
+        None
+    }
+}
+
+struct ReadAheadState {
+    url: String,
+    total_size: u64,
+    forward_all_headers: bool,
+    cursor: u64,
+    generation: u64,
+    target_workers: usize,
+    max_workers: usize,
+    active_workers: usize,
+    in_flight_ranges: Vec<(u64, u64)>,
+    completed_since_ramp: u32,
+    consecutive_failures: u32,
+    last_429_count: usize,
+    fatal_error: Option<String>,
+    coordinator_running: bool,
+    active_readers: usize,
+    last_reader_activity: Instant,
+    cancel_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for ReadAheadState {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            total_size: 0,
+            forward_all_headers: true,
+            cursor: 0,
+            generation: 0,
+            target_workers: 4,
+            max_workers: 8,
+            active_workers: 0,
+            in_flight_ranges: Vec::new(),
+            completed_since_ramp: 0,
+            consecutive_failures: 0,
+            last_429_count: 0,
+            fatal_error: None,
+            coordinator_running: false,
+            active_readers: 0,
+            last_reader_activity: Instant::now(),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+/// Multi-connection segmented read-ahead scheduler for direct Range-capable
+/// streams. Keeps up to 128 MiB buffered ahead of the player cursor in
+/// DirectRangeCache, scales worker concurrency up on per-connection-throttled
+/// hosts (e.g. PixelDrain, slow R2 edges), and immediately scales down on 429.
+struct ReadAheadEngine {
+    inner: Mutex<ReadAheadState>,
+    wake_coordinator: Arc<tokio::sync::Notify>,
+}
+
+impl Default for ReadAheadEngine {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(ReadAheadState::default()),
+            wake_coordinator: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+struct ReaderGuard {
+    engine: Arc<ReadAheadEngine>,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.engine.inner.lock() {
+            st.active_readers = st.active_readers.saturating_sub(1);
+            st.last_reader_activity = Instant::now();
+        }
+        self.engine.wake_coordinator.notify_one();
+    }
+}
+
+struct InFlightRangeGuard {
+    engine: Arc<ReadAheadEngine>,
+    cache_notify: Arc<tokio::sync::Notify>,
+    range: (u64, u64),
+    count_as_worker: bool,
+}
+
+impl Drop for InFlightRangeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.engine.inner.lock() {
+            if let Some(pos) = st.in_flight_ranges.iter().position(|&r| r == self.range) {
+                st.in_flight_ranges.swap_remove(pos);
+            }
+            if self.count_as_worker {
+                st.active_workers = st.active_workers.saturating_sub(1);
+            }
+        }
+        self.engine.wake_coordinator.notify_one();
+        self.cache_notify.notify_waiters();
+    }
+}
+
+impl ReadAheadEngine {
+    fn host_concurrency_profile(url: &str) -> (usize, usize) {
+        let lower = url.to_ascii_lowercase();
+        let (init, max) = if lower.contains("pixeldrain.") {
+            // PixelDrain enforces a 4-concurrent-TCP-socket limit over HTTP/1.1
+            // (socket #5 returns 403); 4 parallel sockets maximize speed cleanly.
+            (4, 4)
+        } else if lower.contains("r2.cloudflarestorage.com") {
+            // Start at 4 workers after warm chunk 0 succeeds, ramping up to 8 on
+            // healthy edges (3.5x-4x speedup); immediately halves on any 429.
+            (4, 8)
+        } else if lower.contains(".workers.dev") || lower.contains("googleusercontent.com") {
+            (2, 4)
+        } else {
+            (6, 8)
+        };
+        if cfg!(target_os = "android") {
+            (init.min(4), max.min(4))
+        } else {
+            (init, max)
+        }
+    }
+
+    fn register_external_in_flight(
+        self: &Arc<Self>,
+        url: &str,
+        total_size: u64,
+        range: (u64, u64),
+        cache_notify: Arc<tokio::sync::Notify>,
+    ) -> InFlightRangeGuard {
+        if let Ok(mut st) = self.inner.lock() {
+            if st.url != url {
+                let (init, max) = Self::host_concurrency_profile(url);
+                st.url = url.to_string();
+                st.total_size = total_size;
+                st.cursor = 0;
+                st.generation = st.generation.wrapping_add(1);
+                st.target_workers = init;
+                st.max_workers = max;
+                st.in_flight_ranges.clear();
+                st.completed_since_ramp = 0;
+                st.consecutive_failures = 0;
+                st.fatal_error = None;
+                st.cancel_notify.notify_waiters();
+                st.cancel_notify = Arc::new(tokio::sync::Notify::new());
+            }
+            st.in_flight_ranges.push(range);
+        }
+        InFlightRangeGuard {
+            engine: Arc::clone(self),
+            cache_notify,
+            range,
+            count_as_worker: false,
+        }
+    }
+
+    fn attach_reader(
+        self: &Arc<Self>,
+        ctx: &ProxyContext,
+        url: &str,
+        total_size: u64,
+        forward_all_headers: bool,
+        start_cursor: u64,
+    ) -> ReaderGuard {
+        let should_spawn = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let same_url = st.url == url && st.total_size == total_size;
+            let far_seek = !same_url
+                || start_cursor < st.cursor.saturating_sub(READAHEAD_BEHIND_KEEP_BYTES)
+                || start_cursor > st.cursor.saturating_add(READAHEAD_WINDOW_BYTES / 2);
+
+            if !same_url {
+                let (init, max) = Self::host_concurrency_profile(url);
+                st.url = url.to_string();
+                st.total_size = total_size;
+                st.forward_all_headers = forward_all_headers;
+                st.target_workers = init;
+                st.max_workers = max;
+                st.last_429_count = ctx.rate_guard.rate_limited_count();
+                st.completed_since_ramp = 0;
+                st.consecutive_failures = 0;
+                st.fatal_error = None;
+                st.cursor = start_cursor;
+                st.generation = st.generation.wrapping_add(1);
+                st.cancel_notify.notify_waiters();
+                st.cancel_notify = Arc::new(tokio::sync::Notify::new());
+            } else {
+                st.forward_all_headers = forward_all_headers;
+                st.fatal_error = None;
+                st.consecutive_failures = 0;
+                if far_seek {
+                    st.cursor = start_cursor;
+                    st.generation = st.generation.wrapping_add(1);
+                    st.cancel_notify.notify_waiters();
+                    st.cancel_notify = Arc::new(tokio::sync::Notify::new());
+                } else {
+                    st.cursor = start_cursor;
+                }
+            }
+            st.active_readers = st.active_readers.saturating_add(1);
+            st.last_reader_activity = now;
+            if !st.coordinator_running {
+                st.coordinator_running = true;
+                true
+            } else {
+                false
+            }
+        };
+        ctx.direct_cache.set_read_cursor(url, start_cursor);
+        if should_spawn {
+            let engine = Arc::clone(self);
+            let ctx_clone = ctx.clone();
+            tokio::spawn(async move {
+                engine.run_coordinator(ctx_clone).await;
+            });
+        }
+        self.wake_coordinator.notify_one();
+        ReaderGuard {
+            engine: Arc::clone(self),
+        }
+    }
+
+    fn advance_cursor(&self, cache: &DirectRangeCache, url: &str, cursor: u64) {
+        let should_wake = {
+            let Ok(mut st) = self.inner.lock() else {
+                return;
+            };
+            if st.url != url {
+                return;
+            }
+            st.last_reader_activity = Instant::now();
+            if cursor > st.cursor {
+                let stride = READAHEAD_BLOCK_BYTES / 2;
+                let crossed = cursor / stride != st.cursor / stride;
+                st.cursor = cursor;
+                crossed
+            } else {
+                false
+            }
+        };
+        cache.set_read_cursor(url, cursor);
+        if should_wake {
+            self.wake_coordinator.notify_one();
+        }
+    }
+
+    fn fatal_error(&self, url: &str) -> Option<String> {
+        let st = self.inner.lock().ok()?;
+        if st.url == url {
+            st.fatal_error.clone()
+        } else {
+            None
+        }
+    }
+
+    fn next_unassigned_block(cache: &DirectRangeCache, st: &ReadAheadState) -> Option<(u64, u64)> {
+        if st.total_size == 0 || st.cursor >= st.total_size {
+            return None;
+        }
+        let window_end = st
+            .cursor
+            .saturating_add(READAHEAD_WINDOW_BYTES)
+            .min(st.total_size);
+        let mut scan = st.cursor;
+        while scan < window_end {
+            let cached_end = cache.contiguous_end_from(&st.url, scan, window_end);
+            if cached_end > scan {
+                scan = cached_end;
+                continue;
+            }
+            if let Some(&(_, inf_end)) = st
+                .in_flight_ranges
+                .iter()
+                .find(|&&(s, e)| s <= scan && scan < e)
+            {
+                scan = inf_end;
+                continue;
+            }
+            let next_boundary = ((scan / READAHEAD_BLOCK_BYTES) + 1)
+                .saturating_mul(READAHEAD_BLOCK_BYTES)
+                .min(st.total_size)
+                .min(window_end);
+            let mut block_end = next_boundary;
+            if let Some(next_cached) = cache.next_cached_start_after(&st.url, scan, block_end) {
+                block_end = block_end.min(next_cached);
+            }
+            for &(s, _) in &st.in_flight_ranges {
+                if s > scan && s < block_end {
+                    block_end = s;
+                }
+            }
+            if block_end > scan {
+                return Some((scan, block_end));
+            }
+            scan = scan.saturating_add(1);
+        }
+        None
+    }
+
+    async fn run_coordinator(self: Arc<Self>, ctx: ProxyContext) {
+        loop {
+            let mut to_spawn: Vec<(String, u64, u64, u64, bool, Arc<tokio::sync::Notify>)> =
+                Vec::new();
+            let idle_shutdown = {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_429 = ctx.rate_guard.rate_limited_count();
+                if cur_429 > st.last_429_count {
+                    st.last_429_count = cur_429;
+                    st.target_workers = (st.target_workers / 2).max(1);
+                    st.completed_since_ramp = 0;
+                }
+
+                if st.fatal_error.is_some()
+                    || (st.active_readers == 0
+                        && st.last_reader_activity.elapsed() > Duration::from_secs(20))
+                {
+                    st.coordinator_running = false;
+                    true
+                } else {
+                    while st.active_workers < st.target_workers {
+                        let Some((b_start, b_end)) =
+                            Self::next_unassigned_block(&ctx.direct_cache, &st)
+                        else {
+                            break;
+                        };
+                        st.in_flight_ranges.push((b_start, b_end));
+                        st.active_workers += 1;
+                        to_spawn.push((
+                            st.url.clone(),
+                            b_start,
+                            b_end,
+                            st.generation,
+                            st.forward_all_headers,
+                            Arc::clone(&st.cancel_notify),
+                        ));
+                    }
+                    false
+                }
+            };
+
+            if idle_shutdown {
+                break;
+            }
+
+            for (url, b_start, b_end, epoch, forward_all, cancel) in to_spawn {
+                let engine_clone = Arc::clone(&self);
+                let ctx_clone = ctx.clone();
+                tokio::spawn(async move {
+                    engine_clone
+                        .fetch_block_worker(
+                            ctx_clone,
+                            url,
+                            b_start,
+                            b_end,
+                            epoch,
+                            forward_all,
+                            cancel,
+                        )
+                        .await;
+                });
+            }
+
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.wake_coordinator.notified())
+                .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_block_worker(
+        self: Arc<Self>,
+        ctx: ProxyContext,
+        url: String,
+        block_start: u64,
+        block_end_excl: u64,
+        epoch: u64,
+        forward_all_headers: bool,
+        cancel: Arc<tokio::sync::Notify>,
+    ) {
+        let _guard = InFlightRangeGuard {
+            engine: Arc::clone(&self),
+            cache_notify: Arc::clone(&ctx.direct_cache.notify),
+            range: (block_start, block_end_excl),
+            count_as_worker: true,
+        };
+
+        let range_hdr = format!("bytes={block_start}-{}", block_end_excl - 1);
+        let resp = tokio::select! {
+            r = send_upstream_with_retry(
+                &ctx.client,
+                "GET",
+                &url,
+                &ctx.auth_headers,
+                forward_all_headers,
+                Some(&range_hdr),
+                &ctx.rate_guard,
+            ) => r,
+            _ = cancel.notified() => return,
+        };
+
+        let upstream = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                let mut st = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+                if st.generation == epoch && st.url == url {
+                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                    if st.consecutive_failures >= 8 {
+                        st.fatal_error = Some(e);
+                    }
+                }
+                return;
+            }
+        };
+
+        let status = upstream.status();
+        let valid_206 = status == reqwest::StatusCode::PARTIAL_CONTENT
+            && upstream
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_start_end_u64)
+                .is_some_and(|(rs, _)| rs == block_start);
+
+        if !valid_206 {
+            let mut st = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            if st.generation == epoch && st.url == url {
+                // Many CDNs (e.g. PixelDrain over HTTP/1.1) reject excess
+                // concurrent connections with 403/429/503 while existing
+                // streams continue healthy. Auto-discover and clamp max_workers
+                // instead of aborting the active playback stream.
+                let is_concurrency_reject = matches!(
+                    status,
+                    reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::TOO_MANY_REQUESTS
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                );
+                if is_concurrency_reject && st.target_workers > 1 {
+                    let capped = st
+                        .active_workers
+                        .saturating_sub(1)
+                        .min(st.target_workers / 2)
+                        .max(1);
+                    st.max_workers = st.max_workers.min(capped).max(1);
+                    st.target_workers = st.target_workers.min(st.max_workers);
+                    st.completed_since_ramp = 0;
+                    return;
+                }
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                let is_fatal_status = matches!(
+                    status,
+                    reqwest::StatusCode::UNAUTHORIZED
+                        | reqwest::StatusCode::FORBIDDEN
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::GONE
+                        | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                );
+                if (is_fatal_status
+                    && st.target_workers == 1
+                    && block_start <= st.cursor + READAHEAD_BLOCK_BYTES
+                    && st.consecutive_failures >= 3)
+                    || st.consecutive_failures >= 10
+                {
+                    st.fatal_error = Some(format!("HTTP {}", status.as_u16()));
+                }
+            }
+            return;
+        }
+
+        let mut stream = upstream.bytes_stream();
+        let mut cursor = block_start;
+        let mut pending = Vec::with_capacity(READAHEAD_COALESCE_LEADING_BYTES);
+        let mut pending_start = block_start;
+
+        while cursor < block_end_excl {
+            let next = tokio::select! {
+                c = tokio::time::timeout(
+                    Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS),
+                    stream.next(),
+                ) => c,
+                _ = cancel.notified() => break,
+            };
+            match next {
+                Ok(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let remaining = (block_end_excl - cursor) as usize;
+                    let take = chunk.len().min(remaining);
+                    if pending.is_empty() {
+                        pending_start = cursor;
+                    }
+                    pending.extend_from_slice(&chunk[..take]);
+                    cursor = cursor.saturating_add(take as u64);
+
+                    let (stale, near_reader) = {
+                        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let is_stale = st.generation != epoch || block_end_excl <= st.cursor;
+                        let is_near =
+                            pending_start <= st.cursor.saturating_add(READAHEAD_BLOCK_BYTES);
+                        (is_stale, is_near)
+                    };
+                    if stale {
+                        break;
+                    }
+
+                    let flush_threshold = if near_reader {
+                        READAHEAD_COALESCE_LEADING_BYTES
+                    } else {
+                        READAHEAD_COALESCE_BACKGROUND_BYTES
+                    };
+                    if pending.len() >= flush_threshold || cursor >= block_end_excl {
+                        ctx.direct_cache.insert(&url, pending_start, &pending);
+                        pending.clear();
+                    }
+                    ctx.rate_guard.pace_bytes(take).await;
+                }
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            }
+        }
+
+        if !pending.is_empty() {
+            ctx.direct_cache.insert(&url, pending_start, &pending);
+        }
+
+        if cursor > block_start {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == epoch && st.url == url {
+                st.consecutive_failures = 0;
+                if cursor >= block_end_excl && !ctx.rate_guard.is_throttled() {
+                    st.completed_since_ramp = st.completed_since_ramp.saturating_add(1);
+                    if st.completed_since_ramp >= 2 && st.target_workers < st.max_workers {
+                        st.target_workers += 1;
+                        st.completed_since_ramp = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum WarmReady {
+    Stream {
+        res: reqwest::Response,
+        stream_offset: u64,
+    },
+    /// Block 0 (0..2 MiB) is actively draining into DirectRangeCache; players
+    /// should read directly from DirectRangeCache + ReadAheadEngine.
+    Draining,
 }
 
 enum WarmState {
@@ -364,6 +1093,8 @@ struct ProxyContext {
     warm_direct: Arc<tokio::sync::Mutex<Option<WarmState>>>,
     direct_cache: Arc<DirectRangeCache>,
     rate_guard: Arc<RateGuard>,
+    read_ahead: Arc<ReadAheadEngine>,
+    hls_tracker: Arc<HlsPlaylistTracker>,
 }
 struct ConnectionGuard {
     conns: Arc<AtomicUsize>,
@@ -507,8 +1238,9 @@ pub async fn run_sidecar(
 
     let is_dash = crate::player::is_dash_url(&target_url);
     let client = crate::net::build_http_client(|| {
-        let mut builder = crate::net::http_client_builder_base()
-            .pool_max_idle_per_host(16)
+        let builder = crate::net::http_client_builder_base()
+            .user_agent(crate::net::DEFAULT_BROWSER_USER_AGENT)
+            .pool_max_idle_per_host(32)
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
@@ -525,14 +1257,11 @@ pub async fn run_sidecar(
                     attempt.follow()
                 }
             }));
-        // DASH splits segments into 16 parallel 95KB range fetches that benefit
-        // from distinct HTTP/1.1 TCP sockets. Direct MKV/MP4 streams use ALPN
-        // HTTP/2 when supported so seeks & audio-track switches reuse the warm
-        // TLS connection via RST_STREAM without a cold TCP+TLS handshake.
-        if is_dash {
-            builder = builder.http1_only();
-        }
-        builder
+        // Use distinct pooled HTTP/1.1 TCP sockets for both DASH and segmented
+        // direct read-ahead workers: each parallel worker gets its own TCP cwnd
+        // (proven 1.5x-2.1x faster than single-TCP HTTP/2 on high-RTT links)
+        // while pool_max_idle_per_host(32) reuses warm TLS sockets on seeks.
+        builder.http1_only()
     });
 
     let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -582,6 +1311,8 @@ pub async fn run_sidecar(
         warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
         direct_cache: Arc::new(DirectRangeCache::default()),
         rate_guard: Arc::new(RateGuard::default()),
+        read_ahead: Arc::new(ReadAheadEngine::default()),
+        hls_tracker: Arc::new(HlsPlaylistTracker::default()),
     };
 
     if is_dash {
@@ -591,34 +1322,51 @@ pub async fn run_sidecar(
             warmup_dash_sidecar(&warm_ctx, &warm_url).await;
         });
     } else if is_safe_proxy_url(&target_url) {
-        // Pre-connect once with GET Range: bytes=0- while the player boots and
-        // seed the first chunk into DirectRangeCache. MPC-HC's initial header
-        // probe (GET without Range) is served straight from RAM with zero
-        // duplicate upstream hit, and Lavf's subsequent Range: bytes=0- claims
-        // the already-open stream seamlessly.
+        // Pre-connect once with GET Range: bytes=0-2097151 while the player boots.
+        // For Range-capable files >= 4 MiB, seed the first chunk into DirectRangeCache
+        // and continue draining block 0 (0..2 MiB) in the background so MPC-HC's probe
+        // and Lavf's Range: bytes=0- read immediately from RAM while ReadAheadEngine
+        // saturates blocks 1..N in parallel.
         let (tx, rx) = tokio::sync::oneshot::channel();
         let warm_url = encode_proxy_path_only(&target_url);
         let warm_client = ctx.client.clone();
         let warm_headers = Arc::clone(&ctx.auth_headers);
         let warm_cache = Arc::clone(&ctx.direct_cache);
         let warm_guard = Arc::clone(&ctx.rate_guard);
+        let warm_engine = Arc::clone(&ctx.read_ahead);
         let warm_slot = Arc::clone(&ctx.warm_direct);
         let warm_url_task = warm_url.clone();
         let handle = tokio::spawn(async move {
-            let res = send_upstream_with_retry(
+            let init_range = format!("bytes=0-{}", READAHEAD_BLOCK_BYTES - 1);
+            let mut res = send_upstream_with_retry(
                 &warm_client,
                 "GET",
                 &warm_url_task,
                 &warm_headers,
                 true,
-                Some("bytes=0-"),
+                Some(&init_range),
                 &warm_guard,
             )
             .await;
+            if let Ok(ref r) = res
+                && r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            {
+                res = send_upstream_with_retry(
+                    &warm_client,
+                    "GET",
+                    &warm_url_task,
+                    &warm_headers,
+                    true,
+                    Some("bytes=0-"),
+                    &warm_guard,
+                )
+                .await;
+            }
             let out = match res {
                 Ok(mut resp) if resp.status().is_success() => {
                     let is_hls = is_hls_response(&resp, &warm_url_task);
                     let mut stream_offset = 0u64;
+                    let mut drain_target: Option<(u64, u64)> = None;
                     if !is_hls && !is_subtitle_url(&warm_url_task) {
                         let ct = resp
                             .headers()
@@ -626,7 +1374,8 @@ pub async fn run_sidecar(
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("application/octet-stream")
                             .to_string();
-                        let total = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                        let is_206 = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                        let total = if is_206 {
                             resp.headers()
                                 .get(reqwest::header::CONTENT_RANGE)
                                 .and_then(|v| v.to_str().ok())
@@ -634,7 +1383,16 @@ pub async fn run_sidecar(
                         } else {
                             resp.content_length()
                         };
-                        let accepts = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                        let range_end_excl = if is_206 {
+                            resp.headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_content_range_start_end_u64)
+                                .map(|(_, end)| end.saturating_add(1))
+                        } else {
+                            None
+                        };
+                        let accepts = is_206
                             || resp
                                 .headers()
                                 .get(reqwest::header::ACCEPT_RANGES)
@@ -651,12 +1409,77 @@ pub async fn run_sidecar(
                                 warm_cache.insert(&warm_url_task, 0, &first_chunk);
                                 stream_offset = first_chunk.len() as u64;
                             }
+                            if is_206 && total_size >= READAHEAD_MIN_FILE_SIZE {
+                                let end_excl = range_end_excl
+                                    .unwrap_or(READAHEAD_BLOCK_BYTES)
+                                    .min(total_size);
+                                drain_target = Some((total_size, end_excl));
+                            }
                         }
                     }
-                    Ok(WarmReady {
-                        res: resp,
-                        stream_offset,
-                    })
+                    if let Some((total_size, end_excl)) = drain_target {
+                        if stream_offset < end_excl {
+                            let in_flight_guard = warm_engine.register_external_in_flight(
+                                &warm_url_task,
+                                total_size,
+                                (stream_offset, end_excl),
+                                Arc::clone(&warm_cache.notify),
+                            );
+                            let drain_cache = Arc::clone(&warm_cache);
+                            let drain_guard = Arc::clone(&warm_guard);
+                            let drain_url = warm_url_task.clone();
+                            tokio::spawn(async move {
+                                let _g = in_flight_guard;
+                                let mut stream = resp.bytes_stream();
+                                let mut cursor = stream_offset;
+                                let mut pending =
+                                    Vec::with_capacity(READAHEAD_COALESCE_LEADING_BYTES);
+                                let mut pending_start = cursor;
+                                while cursor < end_excl {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS),
+                                        stream.next(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(Ok(chunk))) => {
+                                            if chunk.is_empty() {
+                                                continue;
+                                            }
+                                            let take =
+                                                chunk.len().min((end_excl - cursor) as usize);
+                                            if pending.is_empty() {
+                                                pending_start = cursor;
+                                            }
+                                            pending.extend_from_slice(&chunk[..take]);
+                                            cursor = cursor.saturating_add(take as u64);
+                                            if pending.len() >= READAHEAD_COALESCE_LEADING_BYTES
+                                                || cursor >= end_excl
+                                            {
+                                                drain_cache.insert(
+                                                    &drain_url,
+                                                    pending_start,
+                                                    &pending,
+                                                );
+                                                pending.clear();
+                                            }
+                                            drain_guard.pace_bytes(take).await;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                if !pending.is_empty() {
+                                    drain_cache.insert(&drain_url, pending_start, &pending);
+                                }
+                            });
+                        }
+                        Ok(WarmReady::Draining)
+                    } else {
+                        Ok(WarmReady::Stream {
+                            res: resp,
+                            stream_offset,
+                        })
+                    }
                 }
                 Ok(resp) => Err(format!("HTTP {}", resp.status().as_u16())),
                 Err(e) => Err(e),
@@ -810,7 +1633,7 @@ async fn handle_connection(
     let max_height = ctx.max_height;
     let (reader, writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
-    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, writer);
+    let mut writer = tokio::io::BufWriter::with_capacity(LOCAL_WRITER_CAPACITY, writer);
 
     loop {
         let request_line = match read_line_capped(&mut buf_reader).await {
@@ -1030,9 +1853,93 @@ async fn handle_connection(
             }
         }
 
+        if method == "GET"
+            && let Some(next_hls_urls) = ctx
+                .hls_tracker
+                .lookup_and_next(&target_url, HLS_PREFETCH_LOOKAHEAD)
+        {
+            for next_url in next_hls_urls {
+                if !ctx.segment_cache.contains_or_in_flight(&next_url) {
+                    let cache_clone = Arc::clone(&ctx.segment_cache);
+                    let client_clone = client.clone();
+                    let headers_clone = Arc::clone(&ctx.auth_headers);
+                    let guard_clone = Arc::clone(&ctx.rate_guard);
+                    let fwd = extract_host_authority(&next_url).as_deref() == target_host;
+                    tokio::spawn(async move {
+                        let _ = fetch_or_get_hls_segment(
+                            &cache_clone,
+                            &client_clone,
+                            &next_url,
+                            &headers_clone,
+                            fwd,
+                            &guard_clone,
+                        )
+                        .await;
+                    });
+                }
+            }
+
+            match fetch_or_get_hls_segment(
+                &ctx.segment_cache,
+                client,
+                &target_url,
+                auth_headers,
+                forward_all_headers,
+                &ctx.rate_guard,
+            )
+            .await
+            {
+                Ok((seg_status, content_type, seg_bytes)) => {
+                    let conn_hdr = if client_close { "close" } else { "keep-alive" };
+                    let total = seg_bytes.len();
+                    let parsed_range = range_header
+                        .as_deref()
+                        .and_then(|r| parse_byte_range_request(r, total));
+                    let (out_status, content_range_hdr, body_slice) = if seg_status.is_success()
+                        && let Some((start, end)) = parsed_range
+                    {
+                        (
+                            reqwest::StatusCode::PARTIAL_CONTENT,
+                            format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
+                            &seg_bytes[start..=end],
+                        )
+                    } else {
+                        (seg_status, String::new(), seg_bytes.as_ref())
+                    };
+                    let response_hdr = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{content_range_hdr}Accept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n",
+                        out_status.as_u16(),
+                        out_status.canonical_reason().unwrap_or("OK"),
+                        body_slice.len()
+                    );
+                    writer.write_all(response_hdr.as_bytes()).await?;
+                    writer.write_all(body_slice).await?;
+                    writer.flush().await?;
+                    if client_close {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let body = format!("Gateway Error: {e}");
+                    let response = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    writer.write_all(response.as_bytes()).await?;
+                    writer.flush().await?;
+                    return Ok(());
+                }
+            }
+        }
+
         let range_is_open_start = range_header
             .as_deref()
             .is_some_and(|r| r.trim().eq_ignore_ascii_case("bytes=0-"));
+        let range_starts_at_zero = range_header
+            .as_deref()
+            .and_then(parse_open_or_closed_range_u64)
+            .is_some_and(|(s, _)| s == 0);
         let is_mpc_probe = range_header.is_none()
             && user_agent_header
                 .as_deref()
@@ -1040,12 +1947,12 @@ async fn handle_connection(
 
         // If the single startup warm request is still connecting for this URL,
         // wait for it to populate DirectRangeCache before issuing any request so
-        // MPC-HC's opening probe (GET without Range) + Lavf's Range: bytes=0-
-        // share ONE upstream connection instead of triggering R2 HTTP 429.
+        // MPC-HC's opening probe (GET without Range) + Lavf's Range: bytes=0-...
+        // share ONE upstream connection instead of duplicating block 0 or 429ing.
         if method == "GET"
             && !is_subtitle_url(&target_url)
             && !crate::player::is_dash_url(&target_url)
-            && (range_header.is_none() || range_is_open_start)
+            && (range_header.is_none() || range_starts_at_zero)
         {
             await_warm_direct_ready(&ctx.warm_direct, &target_url).await;
         }
@@ -1090,12 +1997,30 @@ async fn handle_connection(
             }
             // MPC-HC's initial header probe always disconnects right after
             // reading the response headers + first few KB. Briefly watch for
-            // EOF before claiming the warm stream or opening a continuation.
+            // EOF before claiming the warm stream or attaching read-ahead workers.
             if is_mpc_probe {
                 tokio::select! {
                     _ = wait_client_eof(&mut buf_reader) => return Ok(()),
                     _ = tokio::time::sleep(Duration::from_millis(35)) => {}
                 }
+            }
+            if hit.total_size >= READAHEAD_MIN_FILE_SIZE {
+                let ok = stream_from_read_ahead(
+                    ctx,
+                    &target_url,
+                    hit.total_size,
+                    forward_all_headers,
+                    hit.next_offset,
+                    hit.req_end,
+                    &mut writer,
+                    &mut buf_reader,
+                    !keep_alive,
+                )
+                .await?;
+                if !ok || !keep_alive {
+                    return Ok(());
+                }
+                continue;
             }
             if let Some(warm_res) =
                 take_ready_warm_at(&ctx.warm_direct, &target_url, hit.next_offset).await
@@ -1153,11 +2078,96 @@ async fn handle_connection(
             continue;
         }
 
-        // Serve recently streamed byte ranges directly from RAM (32 MiB rolling
-        // cache with pinned MKV header/EOF cues) and either attach the live
-        // pre-warmed stream (0 extra requests!) or pre-open the upstream
-        // continuation in parallel. Makes MPC-HC startup, audio-track switches,
-        // and short seeks instant.
+        // Accelerated multi-connection read-ahead path for Range-capable media
+        // files >= 4 MiB. Keeps up to 128 MiB buffered ahead of playback in RAM
+        // across parallel Range workers so per-connection throttled CDNs saturate
+        // the full internet link without buffering. Small closed probes & MKV
+        // tail Cues probes skip this path so they never reset the playback cursor.
+        if method == "GET"
+            && !is_subtitle_url(&target_url)
+            && !crate::player::is_dash_url(&target_url)
+            && let Some(range_str) = range_header.as_deref()
+            && let Some((req_start, req_end_opt)) = parse_open_or_closed_range_u64(range_str)
+            && let Some((cached_ct, total_size, true)) = ctx.direct_cache.meta(&target_url)
+            && total_size >= READAHEAD_MIN_FILE_SIZE
+            && req_start < total_size
+        {
+            let req_end = req_end_opt
+                .map(|e| e.min(total_size - 1))
+                .unwrap_or(total_size - 1);
+            let req_len = req_end.saturating_sub(req_start).saturating_add(1);
+            let is_tail_probe = req_start >= total_size.saturating_sub(READAHEAD_TAIL_PROBE_BYTES);
+            let is_small_closed_probe =
+                req_end_opt.is_some() && req_len <= READAHEAD_SMALL_RANGE_PROBE_BYTES;
+            if !is_tail_probe && !is_small_closed_probe {
+                if req_start > 0 {
+                    clear_warm_direct(&ctx.warm_direct).await;
+                }
+                let keep_alive = !client_close;
+                let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+                let ct = if cached_ct.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    cached_ct.as_str()
+                };
+                // Attach reader + wait for the first byte at req_start before
+                // committing HTTP 206 headers so an expired URL returns 502 cleanly.
+                let _reader_guard = ctx.read_ahead.attach_reader(
+                    ctx,
+                    &target_url,
+                    total_size,
+                    forward_all_headers,
+                    req_start,
+                );
+                let first_ready = wait_for_read_ahead_first_byte(
+                    ctx,
+                    &target_url,
+                    req_start,
+                    &mut buf_reader,
+                    !keep_alive,
+                )
+                .await;
+                match first_ready {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(err_msg) => {
+                        let body = format!("Gateway Error: {err_msg}");
+                        let response = format!(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        writer.write_all(response.as_bytes()).await?;
+                        writer.flush().await?;
+                        return Ok(());
+                    }
+                }
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nContent-Length: {req_len}\r\nContent-Range: bytes {req_start}-{req_end}/{total_size}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
+                );
+                if writer.write_all(hdr.as_bytes()).await.is_err() {
+                    return Ok(());
+                }
+                let ok = stream_from_read_ahead_attached(
+                    ctx,
+                    &target_url,
+                    req_start,
+                    req_end,
+                    &mut writer,
+                    &mut buf_reader,
+                    !keep_alive,
+                )
+                .await?;
+                if !ok || !keep_alive {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+
+        // Serve recently streamed byte ranges directly from RAM (rolling cache
+        // with pinned MKV header/EOF cues) and either attach the live pre-warmed
+        // stream (0 extra requests!) or pre-open the upstream continuation in
+        // parallel. Makes probes, audio-track switches, and short seeks instant.
         if method == "GET"
             && !is_subtitle_url(&target_url)
             && !crate::player::is_dash_url(&target_url)
@@ -1494,6 +2504,35 @@ async fn handle_connection(
                 let (rewritten, foreign_hosts) =
                     rewrite_hls_playlist(&playlist_str, &final_url, proxy_port, &ctx.token);
                 register_extra_hosts(ctx, &foreign_hosts);
+                let media_segments = extract_hls_media_segments(&playlist_str, &final_url);
+                if !media_segments.is_empty() {
+                    let startup_prefetch: Vec<String> = media_segments
+                        .iter()
+                        .take(HLS_STARTUP_PREFETCH)
+                        .cloned()
+                        .collect();
+                    ctx.hls_tracker.record_segments(media_segments);
+                    for seg_url in startup_prefetch {
+                        if !ctx.segment_cache.contains_or_in_flight(&seg_url) {
+                            let cache_clone = Arc::clone(&ctx.segment_cache);
+                            let client_clone = client.clone();
+                            let headers_clone = Arc::clone(&ctx.auth_headers);
+                            let guard_clone = Arc::clone(&ctx.rate_guard);
+                            let fwd = extract_host_authority(&seg_url).as_deref() == target_host;
+                            tokio::spawn(async move {
+                                let _ = fetch_or_get_hls_segment(
+                                    &cache_clone,
+                                    &client_clone,
+                                    &seg_url,
+                                    &headers_clone,
+                                    fwd,
+                                    &guard_clone,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                }
                 let rewritten_bytes = rewritten.as_bytes();
                 let conn_header = if client_close {
                     "Connection: close\r\n"
@@ -1585,16 +2624,100 @@ async fn handle_connection(
             None
         };
 
-        let cache_sink = cache_offset.map(|off| (&ctx.direct_cache, target_url.as_str(), off));
-        let completed = stream_response_body(
-            upstream_res,
-            &mut writer,
-            &mut buf_reader,
-            !keep_alive,
-            cache_sink,
-            &ctx.rate_guard,
-        )
-        .await?;
+        // If this was a cold playback GET on a Range-capable file >= 4 MiB,
+        // stream the first 2 MiB from the live socket while immediately spinning
+        // up parallel ReadAheadEngine workers behind it, then seamlessly switch
+        // to the RAM buffer on the same HTTP response!
+        let handoff_plan = if method == "GET"
+            && !is_subtitle_url(&target_url)
+            && !crate::player::is_dash_url(&target_url)
+            && let Some(start_off) = cache_offset
+            && let Some((_, total_size, true)) = ctx.direct_cache.meta(&target_url)
+            && total_size >= READAHEAD_MIN_FILE_SIZE
+        {
+            let req_end = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                upstream_res
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_start_end_u64)
+                    .map(|(_, e)| e)
+                    .unwrap_or(total_size - 1)
+            } else {
+                total_size - 1
+            };
+            let span = req_end.saturating_sub(start_off).saturating_add(1);
+            let is_tail = start_off >= total_size.saturating_sub(READAHEAD_TAIL_PROBE_BYTES);
+            if !is_tail && span > READAHEAD_BLOCK_BYTES {
+                Some((start_off, req_end, total_size))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let completed = if let Some((start_off, req_end, total_size)) = handoff_plan {
+            let block0_end = start_off
+                .saturating_add(READAHEAD_BLOCK_BYTES)
+                .min(req_end.saturating_add(1));
+            let in_flight_guard = ctx.read_ahead.register_external_in_flight(
+                &target_url,
+                total_size,
+                (start_off, block0_end),
+                Arc::clone(&ctx.direct_cache.notify),
+            );
+            let _reader_guard = ctx.read_ahead.attach_reader(
+                ctx,
+                &target_url,
+                total_size,
+                forward_all_headers,
+                start_off,
+            );
+            let first_bytes_limit = block0_end - start_off;
+            let (ok, streamed) = stream_response_body_limited(
+                upstream_res,
+                &mut writer,
+                &mut buf_reader,
+                !keep_alive,
+                Some((&ctx.direct_cache, target_url.as_str(), start_off)),
+                &ctx.rate_guard,
+                first_bytes_limit,
+            )
+            .await?;
+            drop(in_flight_guard);
+            if !ok {
+                false
+            } else {
+                let next_off = start_off.saturating_add(streamed);
+                if next_off <= req_end {
+                    stream_from_read_ahead_attached(
+                        ctx,
+                        &target_url,
+                        next_off,
+                        req_end,
+                        &mut writer,
+                        &mut buf_reader,
+                        !keep_alive,
+                    )
+                    .await?
+                } else {
+                    writer.flush().await?;
+                    true
+                }
+            }
+        } else {
+            let cache_sink = cache_offset.map(|off| (&ctx.direct_cache, target_url.as_str(), off));
+            stream_response_body(
+                upstream_res,
+                &mut writer,
+                &mut buf_reader,
+                !keep_alive,
+                cache_sink,
+                &ctx.rate_guard,
+            )
+            .await?
+        };
 
         if !completed || !keep_alive {
             return Ok(());
@@ -1867,15 +2990,158 @@ async fn take_ready_warm_at(
     let mut guard = slot.lock().await;
     let matches = matches!(
         guard.as_ref(),
-        Some(WarmState::Ready { url, ready })
-            if url == target_url && ready.stream_offset == expected_offset
+        Some(WarmState::Ready {
+            url,
+            ready: WarmReady::Stream { stream_offset, .. },
+        }) if url == target_url && *stream_offset == expected_offset
     );
     if matches {
-        if let Some(WarmState::Ready { ready, .. }) = guard.take() {
-            return Some(ready.res);
+        if let Some(WarmState::Ready {
+            ready: WarmReady::Stream { res, .. },
+            ..
+        }) = guard.take()
+        {
+            return Some(res);
         }
     }
     None
+}
+
+async fn wait_for_read_ahead_first_byte(
+    ctx: &ProxyContext,
+    target_url: &str,
+    req_start: u64,
+    buf_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    watch_client_eof: bool,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS);
+    loop {
+        let notified = ctx.direct_cache.notify.notified();
+        if ctx
+            .direct_cache
+            .contiguous_end_from(target_url, req_start, req_start.saturating_add(1))
+            > req_start
+        {
+            return Ok(true);
+        }
+        if let Some(err) = ctx.read_ahead.fatal_error(target_url) {
+            return Err(err);
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("read-ahead timed out waiting for initial bytes".to_string());
+        };
+        if watch_client_eof {
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(rem.min(Duration::from_millis(250))) => {}
+                _ = wait_client_eof(buf_reader) => return Ok(false),
+            }
+        } else {
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(rem.min(Duration::from_millis(250))) => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_from_read_ahead(
+    ctx: &ProxyContext,
+    target_url: &str,
+    total_size: u64,
+    forward_all_headers: bool,
+    start_offset: u64,
+    end_inclusive: u64,
+    writer: &mut tokio::io::BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    buf_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    watch_client_eof: bool,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let _reader_guard = ctx.read_ahead.attach_reader(
+        ctx,
+        target_url,
+        total_size,
+        forward_all_headers,
+        start_offset,
+    );
+    stream_from_read_ahead_attached(
+        ctx,
+        target_url,
+        start_offset,
+        end_inclusive,
+        writer,
+        buf_reader,
+        watch_client_eof,
+    )
+    .await
+}
+
+async fn stream_from_read_ahead_attached(
+    ctx: &ProxyContext,
+    target_url: &str,
+    start_offset: u64,
+    end_inclusive: u64,
+    writer: &mut tokio::io::BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    buf_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    watch_client_eof: bool,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let mut cursor = start_offset;
+    let mut last_progress = Instant::now();
+
+    while cursor <= end_inclusive {
+        let notified = ctx.direct_cache.notify.notified();
+        if let Some(hit) = ctx
+            .direct_cache
+            .read_contiguous(target_url, cursor, Some(end_inclusive))
+        {
+            for (buf, s, e) in hit.slices {
+                if watch_client_eof {
+                    let write_res = tokio::select! {
+                        r = writer.write_all(&buf[s..e]) => Some(r),
+                        _ = wait_client_eof(buf_reader) => None,
+                    };
+                    match write_res {
+                        Some(Ok(())) => {}
+                        _ => return Ok(false),
+                    }
+                } else if writer.write_all(&buf[s..e]).await.is_err() {
+                    return Ok(false);
+                }
+            }
+            cursor = hit.next_offset;
+            last_progress = Instant::now();
+            ctx.read_ahead
+                .advance_cursor(&ctx.direct_cache, target_url, cursor);
+            continue;
+        }
+
+        // Flush everything buffered so far before waiting for the next network chunk.
+        if writer.flush().await.is_err() {
+            return Ok(false);
+        }
+        if ctx.read_ahead.fatal_error(target_url).is_some() {
+            return Ok(false);
+        }
+        if last_progress.elapsed() >= Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS) {
+            return Ok(false);
+        }
+        ctx.read_ahead.wake_coordinator.notify_one();
+
+        if watch_client_eof {
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = wait_client_eof(buf_reader) => return Ok(false),
+            }
+        } else {
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+    writer.flush().await?;
+    Ok(true)
 }
 
 async fn clear_warm_direct(slot: &Arc<tokio::sync::Mutex<Option<WarmState>>>) {
@@ -2005,16 +3271,39 @@ fn rewrite_hls_playlist(
     (out, foreign_hosts)
 }
 
-async fn stream_response_body(
+fn extract_hls_media_segments(playlist: &str, base_url: &reqwest::Url) -> Vec<String> {
+    if !playlist.contains("#EXTINF") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in playlist.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Ok(resolved) = base_url.join(trimmed) {
+            let abs = resolved.as_str();
+            let path_lower = resolved.path().to_ascii_lowercase();
+            if is_safe_proxy_url(abs) && !path_lower.ends_with(".m3u8") {
+                out.push(abs.to_string());
+            }
+        }
+    }
+    out
+}
+
+async fn stream_response_body_limited(
     upstream_res: reqwest::Response,
     writer: &mut tokio::io::BufWriter<tokio::net::tcp::OwnedWriteHalf>,
     buf_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     watch_client_eof: bool,
     mut cache_sink: Option<(&Arc<DirectRangeCache>, &str, u64)>,
     rate_guard: &RateGuard,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    max_bytes: u64,
+) -> Result<(bool, u64), Box<dyn std::error::Error + Send + Sync>> {
     let mut stream = upstream_res.bytes_stream();
-    loop {
+    let mut sent = 0u64;
+    while sent < max_bytes {
         let next_chunk = if watch_client_eof {
             tokio::select! {
                 chunk = tokio::time::timeout(
@@ -2022,7 +3311,7 @@ async fn stream_response_body(
                     stream.next(),
                 ) => chunk,
                 _ = wait_client_eof(buf_reader) => {
-                    return Ok(false);
+                    return Ok((false, sent));
                 }
             }
         } else {
@@ -2030,25 +3319,125 @@ async fn stream_response_body(
         };
         match next_chunk {
             Ok(Some(Ok(chunk))) => {
+                let take = chunk.len().min((max_bytes - sent) as usize);
+                if take == 0 {
+                    break;
+                }
+                let slice = &chunk[..take];
                 if let Some((cache, url, ref mut offset)) = cache_sink {
-                    cache.insert(url, *offset, &chunk);
-                    *offset = offset.saturating_add(chunk.len() as u64);
+                    cache.insert(url, *offset, slice);
+                    *offset = offset.saturating_add(take as u64);
                 }
-                if writer.write_all(&chunk).await.is_err() || writer.flush().await.is_err() {
-                    return Ok(false);
+                if writer.write_all(slice).await.is_err() {
+                    return Ok((false, sent));
                 }
-                rate_guard.pace_bytes(chunk.len()).await;
+                sent = sent.saturating_add(take as u64);
+                rate_guard.pace_bytes(take).await;
             }
             Ok(Some(Err(e))) => return Err(Box::new(e)),
             Ok(None) => break,
             Err(_elapsed) => {
                 let _ = writer.flush().await;
-                return Ok(false);
+                return Ok((false, sent));
             }
         }
     }
     writer.flush().await?;
-    Ok(true)
+    Ok((true, sent))
+}
+
+async fn stream_response_body(
+    upstream_res: reqwest::Response,
+    writer: &mut tokio::io::BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    buf_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    watch_client_eof: bool,
+    cache_sink: Option<(&Arc<DirectRangeCache>, &str, u64)>,
+    rate_guard: &RateGuard,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    // Decouple upstream network reads from downstream player writes via a
+    // bounded channel (256 chunks ≈ 4-16 MiB) so upstream TCP cwnd stays hot
+    // even while the player pauses between decode frames. Flush only when the
+    // channel has no immediately queued chunks.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Arc<[u8]>, String>>(256);
+    let cache_owned = cache_sink.map(|(c, u, off)| (Arc::clone(c), u.to_string(), off));
+    let reader_task = tokio::spawn(async move {
+        let mut stream = upstream_res.bytes_stream();
+        let mut sink = cache_owned;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS), stream.next())
+                .await
+            {
+                Ok(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let data: Arc<[u8]> = Arc::from(chunk.as_ref());
+                    if let Some((ref cache, ref url, ref mut offset)) = sink {
+                        cache.insert_arc(url, *offset, Arc::clone(&data));
+                        *offset = offset.saturating_add(data.len() as u64);
+                    }
+                    if tx.send(Ok(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(Err(e))) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = tx
+                        .send(Err("upstream chunk idle timeout".to_string()))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut completed = true;
+    loop {
+        let next_item = if let Ok(item) = rx.try_recv() {
+            Some(item)
+        } else {
+            if writer.flush().await.is_err() {
+                completed = false;
+                break;
+            }
+            if watch_client_eof {
+                tokio::select! {
+                    item = rx.recv() => item,
+                    _ = wait_client_eof(buf_reader) => {
+                        completed = false;
+                        break;
+                    }
+                }
+            } else {
+                rx.recv().await
+            }
+        };
+        match next_item {
+            Some(Ok(chunk)) => {
+                let len = chunk.len();
+                if writer.write_all(&chunk).await.is_err() {
+                    completed = false;
+                    break;
+                }
+                rate_guard.pace_bytes(len).await;
+            }
+            Some(Err(_)) => {
+                completed = false;
+                break;
+            }
+            None => break,
+        }
+    }
+    drop(rx);
+    reader_task.abort();
+    if completed {
+        writer.flush().await?;
+    }
+    Ok(completed)
 }
 
 fn encode_proxy_path_only(raw_url: &str) -> String {
@@ -2242,6 +3631,87 @@ async fn fetch_or_get_segment(
         cache.insert(url.to_string(), content_type.clone(), Arc::clone(&data));
     }
     Ok((status, content_type, data))
+}
+
+async fn fetch_or_get_hls_segment(
+    cache: &Arc<SegmentCache>,
+    client: &reqwest::Client,
+    url: &str,
+    auth_headers: &[(String, String)],
+    forward_all_headers: bool,
+    rate_guard: &RateGuard,
+) -> SegmentResult {
+    if let Some((ct, data)) = cache.get(url) {
+        return Ok((reqwest::StatusCode::OK, ct, data));
+    }
+
+    let (is_owner, notify, notified_fut) = match cache.in_flight.lock() {
+        Ok(mut lock) => {
+            if let Some(existing) = lock.get(url) {
+                let n = Arc::clone(existing);
+                (false, Arc::clone(&n), Some(n.notified_owned()))
+            } else {
+                let n = Arc::new(tokio::sync::Notify::new());
+                lock.insert(url.to_string(), Arc::clone(&n));
+                (true, n, None)
+            }
+        }
+        Err(_) => (true, Arc::new(tokio::sync::Notify::new()), None),
+    };
+
+    if let Some(fut) = notified_fut {
+        let _ = tokio::time::timeout(Duration::from_secs(15), fut).await;
+        if let Some((ct, data)) = cache.get(url) {
+            return Ok((reqwest::StatusCode::OK, ct, data));
+        }
+    }
+
+    let _guard = if is_owner {
+        Some(InFlightGuard {
+            cache: Arc::clone(cache),
+            url: url.to_string(),
+            notify,
+        })
+    } else {
+        None
+    };
+
+    let res = send_upstream_with_retry(
+        client,
+        "GET",
+        url,
+        auth_headers,
+        forward_all_headers,
+        None,
+        rate_guard,
+    )
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(std::io::Error::other(e))
+    })?;
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("video/mp2t")
+        .to_string();
+    if !status.is_success() {
+        let body = crate::net::read_capped(res, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        return Ok((status, content_type, Arc::from(body.as_slice())));
+    }
+    let body = crate::net::read_capped(res, MAX_FULL_SEGMENT_BYTES)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })?;
+    let data: Arc<[u8]> = Arc::from(body.as_slice());
+    if !data.is_empty() && data.len() <= MAX_SEGMENT_BYTES {
+        cache.insert(url.to_string(), content_type.clone(), Arc::clone(&data));
+    }
+    Ok((reqwest::StatusCode::OK, content_type, data))
 }
 
 fn build_segment_request(
@@ -3410,6 +4880,8 @@ mod tests {
             warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
             direct_cache: Arc::new(DirectRangeCache::default()),
             rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::new(ReadAheadEngine::default()),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
         };
 
         warmup_dash_sidecar(&ctx, &target_url).await;
@@ -3568,6 +5040,8 @@ mod tests {
             warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
             direct_cache: Arc::new(DirectRangeCache::default()),
             rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::new(ReadAheadEngine::default()),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
         };
         let proxy_task = tokio::spawn(async move {
             loop {
@@ -3695,6 +5169,8 @@ mod tests {
             warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
             direct_cache: Arc::new(DirectRangeCache::default()),
             rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::new(ReadAheadEngine::default()),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
         };
         let proxy_task = tokio::spawn(async move {
             loop {
@@ -3825,6 +5301,8 @@ mod tests {
             warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
             direct_cache: Arc::new(DirectRangeCache::default()),
             rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::new(ReadAheadEngine::default()),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
         };
         let srv = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
@@ -3904,7 +5382,7 @@ mod tests {
 
         let warm_direct = Arc::new(tokio::sync::Mutex::new(Some(WarmState::Ready {
             url: target.clone(),
-            ready: WarmReady {
+            ready: WarmReady::Stream {
                 res: resp,
                 stream_offset,
             },
@@ -3925,5 +5403,517 @@ mod tests {
         combined.extend_from_slice(&rest);
         assert_eq!(combined, payload);
         assert_eq!(up_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_engine_accelerates_large_file_with_parallel_ranges() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 6 MiB file (>= READAHEAD_MIN_FILE_SIZE) served by a mock upstream that
+        // enforces a 60ms delay per Range request, proving parallel workers complete
+        // all 3 blocks concurrently and assemble exact byte-for-byte content.
+        let total_len: usize = 6 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..total_len).map(|i| ((i * 31) % 251) as u8).collect());
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let cur_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_payload = Arc::clone(&payload);
+        let up_ranges = Arc::clone(&seen_ranges);
+        let up_max = Arc::clone(&max_concurrent);
+        let up_cur = Arc::clone(&cur_concurrent);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&up_payload);
+                let ranges = Arc::clone(&up_ranges);
+                let max_c = Arc::clone(&up_max);
+                let cur_c = Arc::clone(&up_cur);
+                tokio::spawn(async move {
+                    let prev = cur_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(prev, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut range_hdr = String::new();
+                    for line in req.lines() {
+                        if let Some(v) = line
+                            .strip_prefix("Range: ")
+                            .or_else(|| line.strip_prefix("range: "))
+                        {
+                            range_hdr = v.trim().to_string();
+                        }
+                    }
+                    ranges.lock().unwrap().push(range_hdr.clone());
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let total = data.len();
+                    let (start, end) = parse_open_or_closed_range_u64(&range_hdr)
+                        .map(|(s, e)| {
+                            (
+                                s as usize,
+                                e.map(|x| (x as usize).min(total - 1)).unwrap_or(total - 1),
+                            )
+                        })
+                        .unwrap_or((0, total - 1));
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                    cur_c.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let direct_cache = Arc::new(DirectRangeCache::default());
+        let target_url = format!("http://{up_addr}/movie_4k.mkv");
+        direct_cache.record_meta(&target_url, "video/x-matroska", total_len as u64, true);
+        let ctx = ProxyContext {
+            proxy_port: proxy_addr.port(),
+            token: "tok".to_string(),
+            client: crate::net::http_client_builder_base()
+                .user_agent(crate::net::DEFAULT_BROWSER_USER_AGENT)
+                .pool_max_idle_per_host(16)
+                .build()
+                .unwrap(),
+            auth_headers: Arc::new(Vec::new()),
+            target_host: Some(up_addr.to_string()),
+            subtitle_url: None,
+            max_height: None,
+            segment_cache: Arc::new(SegmentCache::default()),
+            manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache,
+            rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::new(ReadAheadEngine::default()),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
+        };
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, &c).await;
+                });
+            }
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /tok/http/{up_addr}/movie_4k.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::with_capacity(total_len + 512);
+        client.read_to_end(&mut resp).await.unwrap();
+        let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr = String::from_utf8_lossy(&resp[..hdr_end]);
+        let body = &resp[hdr_end + 4..];
+        assert!(
+            hdr.starts_with("HTTP/1.1 206 Partial Content\r\n"),
+            "got: {hdr}"
+        );
+        assert_eq!(body.len(), total_len);
+        assert_eq!(body, payload.as_slice());
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 2,
+            "expected >= 2 parallel upstream workers, max_concurrent={}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+
+        proxy_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_engine_backs_off_on_429_and_completes_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let total_len: usize = 4 * 1024 * 1024 + 65536;
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..total_len).map(|i| ((i * 17) % 241) as u8).collect());
+        let hit_counter = Arc::new(AtomicUsize::new(0));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_payload = Arc::clone(&payload);
+        let up_hits = Arc::clone(&hit_counter);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&up_payload);
+                let hits = Arc::clone(&up_hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut range_hdr = String::new();
+                    for line in req.lines() {
+                        if let Some(v) = line
+                            .strip_prefix("Range: ")
+                            .or_else(|| line.strip_prefix("range: "))
+                        {
+                            range_hdr = v.trim().to_string();
+                        }
+                    }
+                    let n_hit = hits.fetch_add(1, Ordering::SeqCst);
+                    if n_hit == 1 {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let total = data.len();
+                    let (start, end) = parse_open_or_closed_range_u64(&range_hdr)
+                        .map(|(s, e)| {
+                            (
+                                s as usize,
+                                e.map(|x| (x as usize).min(total - 1)).unwrap_or(total - 1),
+                            )
+                        })
+                        .unwrap_or((0, total - 1));
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let direct_cache = Arc::new(DirectRangeCache::default());
+        let rate_guard = Arc::new(RateGuard::default());
+        let read_ahead = Arc::new(ReadAheadEngine::default());
+        let target_url = format!("http://{up_addr}/limited.mkv");
+        direct_cache.record_meta(&target_url, "video/x-matroska", total_len as u64, true);
+        let ctx = ProxyContext {
+            proxy_port: proxy_addr.port(),
+            token: "tok".to_string(),
+            client: crate::net::http_client_builder_base().build().unwrap(),
+            auth_headers: Arc::new(Vec::new()),
+            target_host: Some(up_addr.to_string()),
+            subtitle_url: None,
+            max_height: None,
+            segment_cache: Arc::new(SegmentCache::default()),
+            manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache,
+            rate_guard: Arc::clone(&rate_guard),
+            read_ahead: Arc::clone(&read_ahead),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
+        };
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, &c).await;
+                });
+            }
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /tok/http/{up_addr}/limited.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::with_capacity(total_len + 512);
+        client.read_to_end(&mut resp).await.unwrap();
+        let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body = &resp[hdr_end + 4..];
+        assert_eq!(body.len(), total_len);
+        assert_eq!(body, payload.as_slice());
+        assert!(rate_guard.rate_limited_count() >= 1);
+        let target_w = read_ahead.inner.lock().unwrap().target_workers;
+        assert!(
+            target_w <= 3,
+            "expected concurrency backoff after 429, got {target_w}"
+        );
+
+        proxy_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_hls_playlist_prefetches_upcoming_segments_into_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seg_hits: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_hits = Arc::clone(&seg_hits);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&up_hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/live/index.m3u8" {
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg_a.ts\n#EXTINF:6.0,\nseg_b.ts\n#EXTINF:6.0,\nseg_c.ts\n#EXT-X-ENDLIST\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body.as_bytes()).await;
+                    } else {
+                        *hits.lock().unwrap().entry(path.to_string()).or_insert(0) += 1;
+                        let body = format!("PAYLOAD:{path}");
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let ctx = ProxyContext {
+            proxy_port: proxy_addr.port(),
+            token: "tok".to_string(),
+            client: crate::net::http_client_builder_base().build().unwrap(),
+            auth_headers: Arc::new(Vec::new()),
+            target_host: Some(up_addr.to_string()),
+            subtitle_url: None,
+            max_height: None,
+            segment_cache: Arc::new(SegmentCache::default()),
+            manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache: Arc::new(DirectRangeCache::default()),
+            rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::new(ReadAheadEngine::default()),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
+        };
+        let cache_check = Arc::clone(&ctx.segment_cache);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, &c).await;
+                });
+            }
+        });
+
+        // 1. Fetch playlist -> should automatically prefetch seg_a, seg_b, seg_c!
+        let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
+        s1.write_all(
+            format!("GET /tok/http/{up_addr}/live/index.m3u8 HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out1 = Vec::new();
+        s1.read_to_end(&mut out1).await.unwrap();
+        let pl_text = String::from_utf8_lossy(&out1);
+        assert!(pl_text.contains(&format!("/tok/http/{up_addr}/live/seg_a.ts")));
+
+        // Wait briefly for background prefetch to populate SegmentCache
+        let seg_b_url = format!("http://{up_addr}/live/seg_b.ts");
+        for _ in 0..30 {
+            if cache_check.get(&seg_b_url).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            cache_check.get(&seg_b_url).is_some(),
+            "seg_b should be prefetched"
+        );
+
+        // 2. Request seg_b through proxy -> served from cache (upstream hit count stays 1!)
+        let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
+        s2.write_all(
+            format!("GET /tok/http/{up_addr}/live/seg_b.ts HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out2 = Vec::new();
+        s2.read_to_end(&mut out2).await.unwrap();
+        let text2 = String::from_utf8_lossy(&out2);
+        assert!(text2.ends_with("PAYLOAD:/live/seg_b.ts"), "got: {text2}");
+        assert_eq!(
+            seg_hits.lock().unwrap().get("/live/seg_b.ts").copied(),
+            Some(1)
+        );
+
+        proxy_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_engine_auto_clamps_on_403_concurrency_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Simulate a host like PixelDrain over HTTP/1.1 that allows at most 2
+        // concurrent sockets and returns HTTP 403 Forbidden to any excess socket.
+        // ReadAheadEngine must auto-clamp max_workers instead of aborting playback.
+        let total_len: usize = 6 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..total_len).map(|i| ((i * 13) % 239) as u8).collect());
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let rejected_403s = Arc::new(AtomicUsize::new(0));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_payload = Arc::clone(&payload);
+        let up_active = Arc::clone(&active_conns);
+        let up_403 = Arc::clone(&rejected_403s);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&up_payload);
+                let active = Arc::clone(&up_active);
+                let rej = Arc::clone(&up_403);
+                tokio::spawn(async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if cur > 2 {
+                        rej.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let mut range_hdr = String::new();
+                    for line in req.lines() {
+                        if let Some(v) = line
+                            .strip_prefix("Range: ")
+                            .or_else(|| line.strip_prefix("range: "))
+                        {
+                            range_hdr = v.trim().to_string();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let total = data.len();
+                    let (start, end) = parse_open_or_closed_range_u64(&range_hdr)
+                        .map(|(s, e)| {
+                            (
+                                s as usize,
+                                e.map(|x| (x as usize).min(total - 1)).unwrap_or(total - 1),
+                            )
+                        })
+                        .unwrap_or((0, total - 1));
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let direct_cache = Arc::new(DirectRangeCache::default());
+        let read_ahead = Arc::new(ReadAheadEngine::default());
+        let target_url = format!("http://{up_addr}/capped.mkv");
+        direct_cache.record_meta(&target_url, "video/x-matroska", total_len as u64, true);
+        let ctx = ProxyContext {
+            proxy_port: proxy_addr.port(),
+            token: "tok".to_string(),
+            client: crate::net::http_client_builder_base().build().unwrap(),
+            auth_headers: Arc::new(Vec::new()),
+            target_host: Some(up_addr.to_string()),
+            subtitle_url: None,
+            max_height: None,
+            segment_cache: Arc::new(SegmentCache::default()),
+            manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache,
+            rate_guard: Arc::new(RateGuard::default()),
+            read_ahead: Arc::clone(&read_ahead),
+            hls_tracker: Arc::new(HlsPlaylistTracker::default()),
+        };
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, &c).await;
+                });
+            }
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /tok/http/{up_addr}/capped.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::with_capacity(total_len + 512);
+        client.read_to_end(&mut resp).await.unwrap();
+        let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let body = &resp[hdr_end + 4..];
+        assert_eq!(body.len(), total_len);
+        assert_eq!(body, payload.as_slice());
+        assert!(rejected_403s.load(Ordering::SeqCst) >= 1);
+        assert!(read_ahead.fatal_error(&target_url).is_none());
+
+        proxy_task.abort();
+        up_task.abort();
     }
 }
