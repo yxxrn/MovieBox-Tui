@@ -16,12 +16,19 @@ async fn capped_page_text(resp: reqwest::Response) -> Result<String, FourKHdHubE
         .map_err(FourKHdHubError::Parse)
 }
 
-pub async fn resolve(
+pub async fn resolve_with_dedup(
     client: &reqwest::Client,
     drive_url: &str,
     intent: ResolutionIntent,
+    visited_hubcloud: &std::sync::Mutex<std::collections::HashSet<String>>,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     validate_resolver_url(drive_url)?;
+    if let Some(drive_key) = canonical_hubcloud_drive_key(drive_url)
+        && let Ok(mut guard) = visited_hubcloud.lock()
+        && !guard.insert(drive_key)
+    {
+        return Ok(Vec::new());
+    }
     let drive_html =
         capped_page_text(client.get(drive_url).send().await?.error_for_status()?).await?;
     let resolver_url = {
@@ -39,7 +46,10 @@ pub async fn resolve(
         capped_page_text(client.get(&resolver_url).send().await?.error_for_status()?).await?;
     let resolver = Html::parse_document(&resolver_html);
 
-    let mut candidates = extract_script_pixeldrain_urls(&resolver_html)
+    // Second PixelServer copy lives in `var pxl = "..."` JS, invisible to
+    // the anchor sweep. Place it ahead of anchor PixelDrain links because the
+    // first anchor copy is often an expired dummy link.
+    let mut candidates = extract_script_pixeldrain_var_urls(&resolver_html)
         .into_iter()
         .map(|url| {
             (
@@ -49,10 +59,8 @@ pub async fn resolve(
             )
         })
         .collect::<Vec<_>>();
-    // Second PixelServer copy lives in `var pxl = "..."` JS, invisible to
-    // the anchor sweep. First anchor copy is often the expired one.
     candidates.extend(
-        extract_script_pixeldrain_var_urls(&resolver_html)
+        extract_script_pixeldrain_urls(&resolver_html)
             .into_iter()
             .map(|url| {
                 (
@@ -71,25 +79,32 @@ pub async fn resolve(
                 if let Some(unwrapped) = unwrap_watch_online_url(href)
                     && let Ok(valid) = validate_playback_url(&unwrapped)
                 {
+                    if is_non_media_page_url(&valid) {
+                        return None;
+                    }
                     return Some((
                         score(&valid, "Watch Online", intent),
                         valid,
                         "Watch Online".to_string(),
                     ));
                 }
-                validate_playback_url(href).ok().map(|url| {
+                validate_playback_url(href).ok().and_then(|url| {
+                    if is_non_media_page_url(&url) {
+                        return None;
+                    }
                     let url = pixeldrain_api_url(&url).unwrap_or(url);
-                    (score(&url, &label, intent), url, clean_label(&label))
+                    Some((score(&url, &label, intent), url, clean_label(&label)))
                 })
             })
             .collect::<Vec<_>>(),
     );
     candidates.sort_by_key(|candidate| candidate.0);
-    let mut resolved = candidates
+    let mut seen_urls = std::collections::HashSet::new();
+    let resolved = candidates
         .into_iter()
+        .filter(|(_, url, _)| seen_urls.insert(url.clone()))
         .map(|(_, url, label)| (url, label, Vec::new()))
         .collect::<Vec<_>>();
-    resolved.dedup_by(|left, right| left.0 == right.0);
     if resolved.is_empty() {
         Err(FourKHdHubError::NoPlayableMirror(
             "no candidates found".into(),
@@ -99,34 +114,83 @@ pub async fn resolve(
     }
 }
 
-pub async fn resolve_hubdrive(
+pub async fn resolve_hubdrive_with_dedup(
     client: &reqwest::Client,
     drive_url: &str,
     intent: ResolutionIntent,
+    visited_hubcloud: &std::sync::Mutex<std::collections::HashSet<String>>,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     validate_hubdrive_url(drive_url)?;
     let html = capped_page_text(client.get(drive_url).send().await?.error_for_status()?).await?;
     let hubcloud_url = extract_hubcloud_drive_url(&html)
         .ok_or_else(|| FourKHdHubError::Parse("HubDrive HubCloud mirror missing".into()))?;
-    resolve(client, &hubcloud_url, intent).await
+    resolve_with_dedup(client, &hubcloud_url, intent, visited_hubcloud).await
 }
 
-pub async fn resolve_greenmotors(
+pub async fn resolve_greenmotors_with_dedup(
     client: &reqwest::Client,
     drive_url: &str,
     intent: ResolutionIntent,
+    visited_hubcloud: &std::sync::Mutex<std::collections::HashSet<String>>,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     validate_greenmotors_url(drive_url)?;
     let html = capped_page_text(client.get(drive_url).send().await?.error_for_status()?).await?;
     let target_url = unpack_greenmotors_url(&html)
         .ok_or_else(|| FourKHdHubError::Parse("GreenMotors mirror target missing".into()))?;
     if target_url.contains("hubcloud.") {
-        resolve(client, &target_url, intent).await
+        resolve_with_dedup(client, &target_url, intent, visited_hubcloud).await
     } else if target_url.contains("hubdrive.") {
-        resolve_hubdrive(client, &target_url, intent).await
+        resolve_hubdrive_with_dedup(client, &target_url, intent, visited_hubcloud).await
     } else {
         validate_playback_url(&target_url).map(|url| vec![(url, "Direct".to_string(), Vec::new())])
     }
+}
+
+fn canonical_hubcloud_drive_key(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    let id = url.path().strip_prefix("/drive/")?.trim_matches('/');
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_ascii_lowercase())
+    }
+}
+
+fn is_non_media_page_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return true;
+    };
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    if path.starts_with("/drive/admin") || path.starts_with("/tg/") {
+        return true;
+    }
+    if matches!(
+        host.as_str(),
+        "one.one.one.one"
+            | "tinyurl.com"
+            | "www.tinyurl.com"
+            | "google.com"
+            | "www.google.com"
+            | "snvhost.com"
+            | "www.snvhost.com"
+            | "t.me"
+            | "telegram.me"
+            | "telegram.org"
+            | "bonuscaf.com"
+            | "fuckingfast.net"
+            | "www.fuckingfast.net"
+    ) {
+        return true;
+    }
+    host_matches_brand(&host, "hdhub4u")
+        || host_matches_brand(&host, "whatsapp")
+        || host_matches_brand(&host, "telegram")
+        || host_matches_brand(&host, "fuckingfast")
 }
 
 fn validate_greenmotors_url(raw: &str) -> Result<(), FourKHdHubError> {
@@ -479,12 +543,19 @@ pub fn score(url: &str, label: &str, intent: ResolutionIntent) -> u8 {
     let value = format!("{} {}", url, label).to_ascii_lowercase();
     match intent {
         ResolutionIntent::Playback => {
-            if value.contains("pixel.hubcloud.")
+            if value.contains("gpdl.")
+                || value.contains("testzip.php")
+                || value.contains("vcloud.php")
+                || value.contains("drive.php")
+            {
+                3
+            } else if value.contains("pixel.hubcloud.")
                 || value.contains("googleusercontent.com")
                 || value.contains("googlevideo.com")
                 || value.contains("cloudflarestorage.com")
                 || value.contains("r2.cloudflarestorage.com")
                 || value.contains("fsl server")
+                || value.contains("fslv2")
                 || value.contains("10gbps")
                 || value.contains("r2.dev")
                 || value.contains("watch online")
@@ -500,12 +571,6 @@ pub fn score(url: &str, label: &str, intent: ResolutionIntent) -> u8 {
                 || value.contains("pixeldrain")
             {
                 2
-            } else if value.contains("testzip.php")
-                || value.contains("vcloud.php")
-                || value.contains("drive.php")
-                || value.contains("gpdl.")
-            {
-                3
             } else {
                 4
             }
@@ -676,6 +741,49 @@ mod tests {
         assert_eq!(
             urls,
             vec!["https://pixeldrain.dev/api/file/live02?download"]
+        );
+    }
+
+    #[test]
+    fn filters_non_media_hubcloud_page_links() {
+        assert!(is_non_media_page_url("https://hubcloud.mov/drive/admin"));
+        assert!(is_non_media_page_url("https://hubcloud.mov/tg/go?id=abc"));
+        assert!(is_non_media_page_url("https://one.one.one.one/"));
+        assert!(is_non_media_page_url(
+            "https://tinyurl.com/Unblock-Ban-Site"
+        ));
+        assert!(is_non_media_page_url("https://www.google.com/search?q=idm"));
+        assert!(is_non_media_page_url("https://snvhost.com/"));
+        assert!(is_non_media_page_url("https://hdhub4u.eat/"));
+        assert!(is_non_media_page_url("https://fuckingfast.net/abc123"));
+        assert!(!is_non_media_page_url(
+            "https://89849b04.r2.cloudflarestorage.com/hub/file?X-Amz-Signature=abc"
+        ));
+        assert!(!is_non_media_page_url(
+            "https://pixeldrain.dev/api/file/BtxQAU3H?download"
+        ));
+        assert!(!is_non_media_page_url(
+            "https://broad-water.example.workers.dev/abc/movie.mkv"
+        ));
+    }
+
+    #[test]
+    fn deprioritizes_gpdl_below_pixeldrain_and_canonicalizes_drive_key() {
+        assert_eq!(
+            score(
+                "https://hubcloud.mov/re/gpdl.php/?id=abc",
+                "Download [Server : 10Gbps]",
+                ResolutionIntent::Playback
+            ),
+            3
+        );
+        assert_eq!(
+            canonical_hubcloud_drive_key("https://hubcloud.mov/drive/PktEkkfuxitpout/").as_deref(),
+            Some("pktekkfuxitpout")
+        );
+        assert_eq!(
+            canonical_hubcloud_drive_key("https://hubcloud.ist/drive/pktekkfuxitpout").as_deref(),
+            Some("pktekkfuxitpout")
         );
     }
 }

@@ -280,18 +280,16 @@ impl MovieBoxService {
         let mut all_captions = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
 
-        let primary_fut = self
-            .moviebox_client
-            .get_ext_captions(subject_id, resource_id);
-        let mut sibling_futs = Vec::new();
+        let mut sibling_set = tokio::task::JoinSet::new();
         for sib in sibling_ids.iter().take(3) {
             if !sib.is_empty() && sib != subject_id {
-                let client = &self.moviebox_client;
-                sibling_futs.push(async move {
-                    tokio::time::timeout(std::time::Duration::from_secs(6), async move {
+                let client = self.moviebox_client.clone();
+                let sib = sib.clone();
+                sibling_set.spawn(async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(3), async move {
                         let page = if episode > 0 { (episode - 1) / 20 + 1 } else { 1 };
                         if let Ok((items, _)) =
-                            client.fetch_resource_page(sib, season, episode, 0, page).await
+                            client.fetch_resource_page(&sib, season, episode, 0, page).await
                         {
                             let matched_item = find_matching_resource_item(&items, season, episode);
                             if let Some(item) = matched_item {
@@ -308,7 +306,7 @@ impl MovieBoxService {
                                         }
                                     });
                                 if let Some(rid) = item_rid {
-                                    if let Ok(res_payload) = client.get_ext_captions(sib, &rid).await
+                                    if let Ok(res_payload) = client.get_ext_captions(&sib, &rid).await
                                     {
                                         return crate::providers::moviebox::adapt::captions_json_to_options(
                                             &res_payload,
@@ -325,8 +323,10 @@ impl MovieBoxService {
             }
         }
 
-        let (primary_res, sibling_results) =
-            tokio::join!(primary_fut, futures::future::join_all(sibling_futs));
+        let primary_res = self
+            .moviebox_client
+            .get_ext_captions(subject_id, resource_id)
+            .await;
         let primary_err = match primary_res {
             Ok(payload) => {
                 Self::append_unique_captions(
@@ -338,8 +338,28 @@ impl MovieBoxService {
             }
             Err(e) => Some(e.to_string()),
         };
-        let siblings_complete =
-            sibling_ids.is_empty() || sibling_results.iter().all(|r| !r.is_empty());
+
+        // Sibling dub caption lookups already ran in parallel with primary;
+        // once primary returns captions, give remaining siblings only a short
+        // 700ms grace window so slow dub pages never stall playback startup.
+        let grace = if all_captions.is_empty() {
+            std::time::Duration::from_secs(3)
+        } else {
+            std::time::Duration::from_millis(700)
+        };
+        let mut sibling_results = Vec::new();
+        let deadline = tokio::time::Instant::now() + grace;
+        while !sibling_set.is_empty() {
+            match tokio::time::timeout_at(deadline, sibling_set.join_next()).await {
+                Ok(Some(Ok(res))) => sibling_results.push(res),
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let all_siblings_settled = sibling_set.is_empty();
+        drop(sibling_set);
+        let siblings_complete = sibling_ids.is_empty()
+            || (all_siblings_settled && sibling_results.iter().all(|r| !r.is_empty()));
         for res in sibling_results {
             Self::append_unique_captions(&mut all_captions, &mut seen_urls, res);
         }

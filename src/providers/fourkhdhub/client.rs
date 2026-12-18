@@ -98,26 +98,39 @@ impl FourKHdHubClient {
         }
         let referer = self.base_url.as_str().trim_end_matches('/').to_string();
         use futures::StreamExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let visited_hubcloud =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let found_playable = std::sync::Arc::new(AtomicBool::new(false));
         let mut resolve_tasks = futures::stream::FuturesUnordered::new();
         for mirror in release.mirrors.iter().take(12) {
             let client = self.client.clone();
             let mirror_url = mirror.resolver_url.clone();
             let mirror_label = mirror.label.clone();
             let mirror_headers = mirror.headers.clone();
+            let visited = std::sync::Arc::clone(&visited_hubcloud);
+            let found = std::sync::Arc::clone(&found_playable);
             resolve_tasks.push(async move {
-                // One retry: greenmotors->hubcloud->gamerxyt is 4 sequential
-                // hops; a single slow hop trips the 7s gate even when the
-                // mirror is healthy. Retry once before giving up on it.
-                let mut attempt =
-                    hubcloud_fetch(&client, &mirror_url, &mirror_label, &mirror_headers, intent)
-                        .await;
-                if attempt.is_err() {
+                // One retry when no mirror is playable yet: a single slow hop
+                // can trip the 5s gate even when the mirror is healthy. Skip
+                // retry once another mirror already passed preflight.
+                let mut attempt = hubcloud_fetch(
+                    &client,
+                    &mirror_url,
+                    &mirror_label,
+                    &mirror_headers,
+                    intent,
+                    &visited,
+                )
+                .await;
+                if attempt.is_err() && !found.load(Ordering::Relaxed) {
                     attempt = hubcloud_fetch(
                         &client,
                         &mirror_url,
                         &mirror_label,
                         &mirror_headers,
                         intent,
+                        &visited,
                     )
                     .await;
                 }
@@ -126,21 +139,42 @@ impl FourKHdHubClient {
         }
 
         let mut preflight_tasks = futures::stream::FuturesUnordered::new();
+        let mut in_flight_scores: std::collections::HashMap<usize, u8> =
+            std::collections::HashMap::new();
         let mut seen = std::collections::HashSet::new();
         let mut spawned_preflights = 0usize;
         let mut fallbacks = Vec::new();
+        let mut best_seekable_score: Option<u8> = None;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        let mut saw_quota_or_rate_limit = false;
 
         loop {
+            if let Some(best_score) = best_seekable_score {
+                let has_better_in_flight = in_flight_scores.values().any(|&s| s < best_score);
+                if resolve_tasks.is_empty() && !has_better_in_flight {
+                    break;
+                }
+            }
+            let grace_sleep = async {
+                if let Some(deadline) = grace_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 Some(resolve_res) = resolve_tasks.next(), if !resolve_tasks.is_empty() => {
                     if let Ok(mut cand_list) = resolve_res {
                         cand_list.sort_by_key(|(url, label, _)| hubcloud::score(url, label, intent));
                         for (url, label, headers) in cand_list {
-                            if spawned_preflights >= 6 || !seen.insert(url.clone()) {
+                            let dedup_key = canonical_mirror_key(&url);
+                            if spawned_preflights >= 6 || !seen.insert(dedup_key) {
                                 continue;
                             }
+                            let task_id = spawned_preflights;
                             spawned_preflights += 1;
                             let cand_score = hubcloud::score(&url, &label, intent);
+                            in_flight_scores.insert(task_id, cand_score);
                             let this = self.clone();
                             let mut merged = headers;
                             if !merged
@@ -156,41 +190,61 @@ impl FourKHdHubClient {
                                 merged.push(("User-Agent".to_string(), BROWSER_UA.to_string()));
                             }
                             preflight_tasks.push(async move {
-                                let (playable_url, is_seekable) =
-                                    this.preflight_with_seekable(&url, &merged).await?;
-                                let resolved_score =
-                                    cand_score.min(hubcloud::score(&playable_url, &label, intent));
-                                Ok::<_, FourKHdHubError>((
-                                    is_seekable,
-                                    resolved_score,
-                                    playable_url,
-                                    label,
-                                    merged,
-                                ))
+                                let res = this.preflight_with_seekable(&url, &merged).await.map(
+                                    |(playable_url, is_seekable)| {
+                                        let resolved_score = cand_score
+                                            .min(hubcloud::score(&playable_url, &label, intent));
+                                        (is_seekable, resolved_score, playable_url, label, merged)
+                                    },
+                                );
+                                (task_id, res)
                             });
                         }
                     }
                 }
-                Some(preflight_res) = preflight_tasks.next(), if !preflight_tasks.is_empty() => {
-                    if let Ok((is_seekable, resolved_score, playable_url, label, headers)) =
-                        preflight_res
-                    {
-                        if is_seekable && resolved_score == 0 {
-                            log::info!(
-                                "4KHDHub seekable mirror playable: {label} ({})",
-                                crate::logging::sanitize_url(&playable_url)
-                            );
-                            return Ok(PlaybackSource {
-                                provider: ProviderKind::FourKHdHub,
-                                url: playable_url,
-                                headers,
-                                subtitle: None,
-                                source_label: label,
-                                max_height: None,
-                            });
+                Some((task_id, preflight_res)) = preflight_tasks.next(), if !preflight_tasks.is_empty() => {
+                    in_flight_scores.remove(&task_id);
+                    match preflight_res {
+                        Ok((is_seekable, resolved_score, playable_url, label, headers)) => {
+                            if is_seekable && resolved_score == 0 {
+                                log::info!(
+                                    "4KHDHub seekable mirror playable: {label} ({})",
+                                    crate::logging::sanitize_url(&playable_url)
+                                );
+                                return Ok(PlaybackSource {
+                                    provider: ProviderKind::FourKHdHub,
+                                    url: playable_url,
+                                    headers,
+                                    subtitle: None,
+                                    source_label: label,
+                                    max_height: None,
+                                });
+                            }
+                            if is_seekable {
+                                found_playable.store(true, Ordering::Relaxed);
+                                best_seekable_score = Some(
+                                    best_seekable_score
+                                        .map_or(resolved_score, |b| b.min(resolved_score)),
+                                );
+                                if grace_deadline.is_none() {
+                                    grace_deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_millis(1200),
+                                    );
+                                }
+                            }
+                            fallbacks.push((is_seekable, resolved_score, playable_url, label, headers));
                         }
-                        fallbacks.push((is_seekable, resolved_score, playable_url, label, headers));
+                        Err(err) => {
+                            let msg = err.to_string().to_ascii_lowercase();
+                            if msg.contains("quota") || msg.contains("429") || msg.contains("rate limit") {
+                                saw_quota_or_rate_limit = true;
+                            }
+                        }
                     }
+                }
+                _ = grace_sleep, if grace_deadline.is_some() => {
+                    break;
                 }
                 else => break,
             }
@@ -221,6 +275,11 @@ impl FourKHdHubClient {
             "4KHDHub: no playable mirror for release {:?}",
             release.filename
         );
+        if saw_quota_or_rate_limit {
+            return Err(FourKHdHubError::NoPlayableMirror(
+                "mirrors quota-exceeded or rate-limited; try another release or provider".into(),
+            ));
+        }
         Err(FourKHdHubError::NoPlayableMirror(
             "all candidate mirrors failed preflight".into(),
         ))
@@ -243,16 +302,21 @@ impl FourKHdHubClient {
     ) -> Result<(String, bool), FourKHdHubError> {
         let probe = async {
             hubcloud::validate_playback_url(url)?;
+            // Probe with open-ended `Range: bytes=0-` (matching real player
+            // requests from MPC-HC/LAV, mpv, and VLC). Bounded probes like
+            // `bytes=0-8191` falsely succeed on Google Drive workers.dev links
+            // whose download quota is exceeded, causing immediate HTTP 403 once
+            // the player opens the stream.
             let mut request = self
                 .client
                 .get(url)
-                .header(reqwest::header::RANGE, "bytes=0-8191");
+                .header(reqwest::header::RANGE, "bytes=0-");
             for (name, value) in headers {
                 request = request.header(name, value);
             }
-            let response = request.send().await?.error_for_status()?;
-            let mut is_seekable = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-            let mut final_url = response.url().clone();
+            let response = check_preflight_status(request.send().await?).await?;
+            let is_seekable = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+            let final_url = response.url().clone();
             hubcloud::validate_playback_url(final_url.as_str())?;
             let content_type = response
                 .headers()
@@ -260,17 +324,14 @@ impl FourKHdHubClient {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if content_type.contains("text/html")
-                || content_type.contains("application/zip")
-                || content_type.contains("text/plain")
-            {
+            if is_rejected_content_type(&content_type) {
                 let body_bytes = crate::net::read_capped(response, 64 * 1024)
                     .await
                     .unwrap_or_default();
                 let body_lower = String::from_utf8_lossy(&body_bytes).to_ascii_lowercase();
                 if body_reports_expired(&body_lower) {
                     return Err(FourKHdHubError::NoPlayableMirror(
-                        "upstream mirror reported expired file link".into(),
+                        "upstream mirror reported expired or quota-exceeded file link".into(),
                     ));
                 }
 
@@ -288,24 +349,23 @@ impl FourKHdHubClient {
                 let mut wrapped_request = self
                     .client
                     .get(&wrapped)
-                    .header(reqwest::header::RANGE, "bytes=0-8191");
+                    .header(reqwest::header::RANGE, "bytes=0-");
                 for (name, value) in headers {
                     wrapped_request = wrapped_request.header(name, value);
                 }
-                let wrapped_response = wrapped_request.send().await?.error_for_status()?;
-                is_seekable = wrapped_response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-                final_url = wrapped_response.url().clone();
-                hubcloud::validate_playback_url(final_url.as_str())?;
+                let wrapped_response =
+                    check_preflight_status(wrapped_request.send().await?).await?;
+                let wrapped_seekable =
+                    wrapped_response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                let wrapped_final = wrapped_response.url().clone();
+                hubcloud::validate_playback_url(wrapped_final.as_str())?;
                 let wrapped_type = wrapped_response
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                if wrapped_type.contains("text/html")
-                    || wrapped_type.contains("application/zip")
-                    || wrapped_type.contains("text/plain")
-                {
+                if is_rejected_content_type(&wrapped_type) {
                     let wrapped_bytes = crate::net::read_capped(wrapped_response, 64 * 1024)
                         .await
                         .unwrap_or_default();
@@ -313,24 +373,24 @@ impl FourKHdHubClient {
                         String::from_utf8_lossy(&wrapped_bytes).to_ascii_lowercase();
                     if body_reports_expired(&wrapped_lower) {
                         return Err(FourKHdHubError::NoPlayableMirror(
-                            "upstream mirror reported expired file link".into(),
+                            "upstream mirror reported expired or quota-exceeded file link".into(),
                         ));
                     }
                     return Err(FourKHdHubError::NoPlayableMirror(format!(
                         "invalid wrapped media content type: {wrapped_type}"
                     )));
                 }
+                validate_media_response(wrapped_response, &wrapped_type).await?;
+                return Ok((wrapped_final.to_string(), wrapped_seekable));
             }
+            validate_media_response(response, &content_type).await?;
             Ok((final_url.to_string(), is_seekable))
         };
 
-        // CDN edge (valentine.guru) intermittently stalls a cold Range probe
-        // 10s+ while succeeding on retry — allow one slow first byte so a
-        // single stall doesn't kill an otherwise healthy 2160p mirror.
-        tokio::time::timeout(std::time::Duration::from_millis(12000), probe)
+        tokio::time::timeout(std::time::Duration::from_millis(8000), probe)
             .await
             .map_err(|_| {
-                FourKHdHubError::NoPlayableMirror("mirror preflight probe timed out (12s)".into())
+                FourKHdHubError::NoPlayableMirror("mirror preflight probe timed out (8s)".into())
             })?
     }
 
@@ -393,26 +453,148 @@ fn build_client() -> reqwest::Client {
     })
 }
 
+const MIN_MEDIA_BYTES: u64 = 64 * 1024;
+
+fn canonical_mirror_key(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let is_presigned_object = host.ends_with(".r2.cloudflarestorage.com")
+        || host.ends_with(".r2.dev")
+        || parsed
+            .query()
+            .is_some_and(|q| q.contains("X-Amz-Signature") || q.contains("X-Amz-Algorithm"));
+    if is_presigned_object {
+        format!("{}://{}{}", parsed.scheme(), host, parsed.path())
+    } else {
+        raw_url.to_string()
+    }
+}
+
+fn is_rejected_content_type(ct_lower: &str) -> bool {
+    ct_lower.starts_with("text/")
+        || ct_lower.starts_with("image/")
+        || ct_lower.contains("text/html")
+        || ct_lower.contains("text/plain")
+        || ct_lower.contains("application/zip")
+        || ct_lower.contains("application/json")
+        || ct_lower.contains("application/xml")
+        || ct_lower.contains("application/xhtml")
+}
+
+fn parse_content_range_total_u64(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().split_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+fn looks_like_text_error_payload(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .skip_while(|&&b| b.is_ascii_whitespace())
+        .take(512)
+        .copied()
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    lower.starts_with("<!doctype")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || lower.starts_with("<error")
+        || (lower.starts_with('{') && (lower.contains("\"error\"") || body_reports_expired(&lower)))
+}
+
+async fn check_preflight_status(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, FourKHdHubError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(FourKHdHubError::NoPlayableMirror(
+            "upstream mirror rate limited (HTTP 429)".into(),
+        ));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let body = crate::net::read_capped(response, 4096)
+            .await
+            .unwrap_or_default();
+        let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        if body_reports_expired(&lower) {
+            return Err(FourKHdHubError::NoPlayableMirror(
+                "upstream mirror quota exceeded (HTTP 403)".into(),
+            ));
+        }
+        return Err(FourKHdHubError::NoPlayableMirror(
+            "upstream mirror returned HTTP 403".into(),
+        ));
+    }
+    Err(FourKHdHubError::NoPlayableMirror(format!(
+        "upstream mirror returned HTTP {}",
+        status.as_u16()
+    )))
+}
+
+async fn validate_media_response(
+    mut response: reqwest::Response,
+    content_type_lower: &str,
+) -> Result<(), FourKHdHubError> {
+    let total_size = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total_u64)
+        .or_else(|| {
+            (response.status() == reqwest::StatusCode::OK)
+                .then(|| response.content_length())
+                .flatten()
+        });
+    if let Some(size) = total_size
+        && size < MIN_MEDIA_BYTES
+    {
+        return Err(FourKHdHubError::NoPlayableMirror(format!(
+            "mirror response too small to be video ({size} bytes)"
+        )));
+    }
+    if content_type_lower.is_empty() || content_type_lower.contains("octet-stream") {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), response.chunk()).await
+            && looks_like_text_error_payload(&chunk)
+        {
+            return Err(FourKHdHubError::NoPlayableMirror(
+                "mirror returned non-media error payload".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn hubcloud_fetch(
     client: &reqwest::Client,
     mirror_url: &str,
     mirror_label: &str,
     mirror_headers: &[(String, String)],
     intent: ResolutionIntent,
+    visited_hubcloud: &std::sync::Mutex<std::collections::HashSet<String>>,
 ) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
     let fetch = async {
         if mirror_url.contains("hubcloud.") {
-            hubcloud::resolve(client, mirror_url, intent).await
+            hubcloud::resolve_with_dedup(client, mirror_url, intent, visited_hubcloud).await
         } else if mirror_url.contains("hubdrive.") {
-            hubcloud::resolve_hubdrive(client, mirror_url, intent).await
+            hubcloud::resolve_hubdrive_with_dedup(client, mirror_url, intent, visited_hubcloud)
+                .await
         } else if mirror_url.contains("greenmotors.") || mirror_url.contains("greenmountmotors.") {
-            hubcloud::resolve_greenmotors(client, mirror_url, intent).await
+            hubcloud::resolve_greenmotors_with_dedup(client, mirror_url, intent, visited_hubcloud)
+                .await
         } else {
             hubcloud::validate_playback_url(mirror_url)
                 .map(|url| vec![(url, mirror_label.to_string(), mirror_headers.to_vec())])
         }
     };
-    tokio::time::timeout(std::time::Duration::from_millis(7000), fetch)
+    tokio::time::timeout(std::time::Duration::from_millis(5000), fetch)
         .await
         .map_err(|_| FourKHdHubError::NoPlayableMirror("mirror resolver timed out".into()))
         .and_then(|res| res)
@@ -481,5 +663,38 @@ mod tests {
         assert_eq!(candidates[0].2, "https://pixeldrain.dev/seekable.mkv");
         assert_eq!(candidates[1].2, "https://r2.dev/unseekable.mkv");
         assert_eq!(candidates[2].2, "https://workers.dev/quota.mkv");
+    }
+
+    #[test]
+    fn canonical_mirror_key_dedups_presigned_r2_signatures() {
+        let a = "https://89849b04.r2.cloudflarestorage.com/hub/59263a?X-Amz-Date=20261218T061338Z&X-Amz-Signature=aaa";
+        let b = "https://89849b04.r2.cloudflarestorage.com/hub/59263a?X-Amz-Date=20261218T061340Z&X-Amz-Signature=bbb";
+        assert_eq!(canonical_mirror_key(a), canonical_mirror_key(b));
+
+        let g1 = "https://hubcloud.mov/re/gpdl.php/?id=111";
+        let g2 = "https://hubcloud.mov/re/gpdl.php/?id=222";
+        assert_ne!(canonical_mirror_key(g1), canonical_mirror_key(g2));
+    }
+
+    #[test]
+    fn rejects_non_media_types_and_disguised_error_payloads() {
+        assert!(is_rejected_content_type("application/json; charset=utf-8"));
+        assert!(is_rejected_content_type("application/xml"));
+        assert!(is_rejected_content_type("text/html; charset=utf-8"));
+        assert!(!is_rejected_content_type("video/x-matroska"));
+        assert!(!is_rejected_content_type("application/octet-stream"));
+
+        assert!(looks_like_text_error_payload(
+            br#"{"error":{"code":403,"reason":"downloadQuotaExceeded"}}"#
+        ));
+        assert!(looks_like_text_error_payload(
+            br#"<?xml version="1.0"?><Error><Code>ServiceUnavailable</Code></Error>"#
+        ));
+        assert!(looks_like_text_error_payload(b"<!DOCTYPE html><html>"));
+        assert!(!looks_like_text_error_payload(b"\x1a\x45\xdf\xa3matroska"));
+        assert_eq!(
+            parse_content_range_total_u64("bytes 0-8191/8403900327"),
+            Some(8_403_900_327)
+        );
     }
 }
