@@ -337,6 +337,79 @@ pub fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
     crate::providers::models::parse_season_episode(text)
 }
 
+fn parse_amz_date_unix(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(4..6)?.parse().ok()?;
+    let day: u32 = s.get(6..8)?.parse().ok()?;
+    let hour: u64 = s.get(9..11)?.parse().ok()?;
+    let min: u64 = s.get(11..13)?.parse().ok()?;
+    let sec: u64 = s.get(13..15)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (UTC days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn is_expired_aws_presigned_url_at(url: &str, now_unix: u64) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let mut amz_date: Option<u64> = None;
+    let mut amz_expires: Option<u64> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("x-amz-date") {
+            amz_date = parse_amz_date_unix(&v);
+        } else if k.eq_ignore_ascii_case("x-amz-expires") {
+            amz_expires = v.parse::<u64>().ok();
+        }
+    }
+    match (amz_date, amz_expires) {
+        (Some(signed_at), Some(ttl)) => now_unix >= signed_at.saturating_add(ttl),
+        _ => false,
+    }
+}
+
+fn is_expired_aws_presigned_url(url: &str) -> bool {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    is_expired_aws_presigned_url_at(url, now.as_secs())
+}
+
+fn is_non_playable_addon_stream(url: &str, combined_text: &str) -> bool {
+    let url_lower = url.to_ascii_lowercase();
+    let text_lower = combined_text.to_ascii_lowercase();
+    if text_lower.contains("you must sign in")
+        || text_lower.contains("10gbps download only")
+        || text_lower.contains("go premium")
+        || text_lower.contains("upgrade to premium")
+    {
+        return true;
+    }
+    url_lower.ends_with("/signin.mp4")
+        || url_lower.contains("hubcloud.") && url_lower.contains("/drive/")
+        || url_lower.contains("hubdrive.") && url_lower.contains("/file/")
+        || url_lower.contains("pixel.hubcloud.")
+        || url_lower.contains("gpdl.")
+        || is_expired_aws_presigned_url(url)
+}
+
 pub fn stream_item_to_release(
     addon_name: &str,
     stream: &StreamItem,
@@ -353,6 +426,9 @@ pub fn stream_item_to_release(
     let desc_str = stream.description.as_deref().unwrap_or_default();
 
     let combined_text = format!("{stream_name_str} {title_str} {desc_str}");
+    if is_non_playable_addon_stream(url, &combined_text) {
+        return None;
+    }
 
     if season > 0 && episode > 0 {
         if let Some((stream_s, stream_e)) = parse_season_episode(&combined_text) {
@@ -640,5 +716,55 @@ mod tests {
             header_map.get("user-agent").map(String::as_str),
             Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         );
+    }
+    #[test]
+    fn test_filters_non_playable_addon_streams() {
+        let html_drive = StreamItem {
+            name: Some("[4KHDHub 1080p]".to_string()),
+            title: Some("[HubCloud] Movie.mkv".to_string()),
+            description: None,
+            url: Some("https://hubcloud.mov/drive/gf6vnfzrnhrmfrr".to_string()),
+            behavior_hints: None,
+        };
+        assert!(stream_item_to_release("HdHub", &html_drive, 0, 0).is_none());
+
+        let signin_stub = StreamItem {
+            name: Some("PenguPlay".to_string()),
+            title: Some("You must sign in".to_string()),
+            description: None,
+            url: Some("https://pengu.uk/signin.mp4".to_string()),
+            behavior_hints: None,
+        };
+        assert!(stream_item_to_release("PenguPlay", &signin_stub, 0, 0).is_none());
+
+        let r2_mkv = StreamItem {
+            name: Some("[HdHub 1080p] [FSLv2]".to_string()),
+            title: Some("Avengers.2018.1080p.mkv".to_string()),
+            description: None,
+            url: Some("https://556138dca7.r2.cloudflarestorage.com/hub3/Avengers.mkv".to_string()),
+            behavior_hints: None,
+        };
+        assert!(stream_item_to_release("HdHub", &r2_mkv, 0, 0).is_some());
+
+        let hls = StreamItem {
+            name: Some("1080p".to_string()),
+            title: Some("Original Audio - Notorrent".to_string()),
+            description: None,
+            url: Some("https://addon.notorrent2.workers.dev/redirect?p=5991930.abc".to_string()),
+            behavior_hints: None,
+        };
+        assert!(stream_item_to_release("NoTorrent", &hls, 0, 0).is_some());
+
+        let expired_r2 = "https://556138dca7.r2.cloudflarestorage.com/hub3/Movie.mkv?X-Amz-Date=20250101T000000Z&X-Amz-Expires=18000";
+        assert!(is_expired_aws_presigned_url_at(expired_r2, 1_735_710_000));
+        assert!(!is_expired_aws_presigned_url_at(expired_r2, 1_735_690_000));
+        let expired_stream = StreamItem {
+            name: Some("HdHub 1080p".to_string()),
+            title: Some("Movie.mkv".to_string()),
+            description: None,
+            url: Some(expired_r2.to_string()),
+            behavior_hints: None,
+        };
+        assert!(stream_item_to_release("HdHub", &expired_stream, 0, 0).is_none());
     }
 }

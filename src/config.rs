@@ -335,7 +335,11 @@ pub fn load_addons() -> Vec<InstalledAddon> {
     };
 
     if !list.iter().any(|a| a.is_core()) {
+        let was_empty = list.is_empty();
         list.insert(0, InstalledAddon::cinemeta_default());
+        if was_empty {
+            list.extend(InstalledAddon::recommended_free_stream_addons());
+        }
         save_addons(&list);
     } else {
         for a in &mut list {

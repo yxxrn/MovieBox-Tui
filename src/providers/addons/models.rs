@@ -519,6 +519,74 @@ impl InstalledAddon {
         }
     }
 
+    /// Curated free direct-HTTP Stremio streaming addons (no Debrid required)
+    /// used as fallback providers alongside MovieBox and 4KHDHub.
+    pub fn recommended_free_stream_addons() -> Vec<Self> {
+        vec![
+            Self {
+                manifest_url: "https://addon.notorrent2.workers.dev/manifest.json".to_string(),
+                name: "NoTorrent".to_string(),
+                version: Some("3.0.0".to_string()),
+                description: Some(
+                    "Direct HTTP/HLS movie and series streams (Original & Multi-Audio)"
+                        .to_string(),
+                ),
+                enabled: true,
+                provides_catalog: false,
+                provides_meta: false,
+                provides_stream: true,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: Vec::new(),
+                stream_types: vec!["movie".to_string(), "series".to_string()],
+                stream_id_prefixes: vec!["tt".to_string()],
+            },
+            Self {
+                manifest_url: "https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyJ9/manifest.json".to_string(),
+                name: "HdHub".to_string(),
+                version: Some("1.0.7".to_string()),
+                description: Some(
+                    "Direct HDHub4u/FSLv2 MKV streams for movies and series".to_string(),
+                ),
+                enabled: true,
+                provides_catalog: false,
+                provides_meta: false,
+                provides_stream: true,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: Vec::new(),
+                stream_types: vec!["movie".to_string(), "series".to_string()],
+                stream_id_prefixes: vec!["tt".to_string()],
+            },
+            Self {
+                manifest_url: "https://stravo.site/local/manifest.json".to_string(),
+                name: "Stravo".to_string(),
+                version: Some("1.0.0".to_string()),
+                description: Some("Direct HTTP MP4 movie and series streams".to_string()),
+                enabled: true,
+                provides_catalog: false,
+                provides_meta: false,
+                provides_stream: true,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: Vec::new(),
+                stream_types: vec!["movie".to_string(), "series".to_string()],
+                stream_id_prefixes: vec!["tt".to_string()],
+            },
+            Self {
+                manifest_url: "https://hyper.stravo.site/local/manifest.json".to_string(),
+                name: "Hyper".to_string(),
+                version: Some("1.0.0".to_string()),
+                description: Some("Direct HTTP H.265 MP4 movie and series streams".to_string()),
+                enabled: true,
+                provides_catalog: false,
+                provides_meta: false,
+                provides_stream: true,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: Vec::new(),
+                stream_types: vec!["movie".to_string(), "series".to_string()],
+                stream_id_prefixes: vec!["tt".to_string()],
+            },
+        ]
+    }
+
     pub fn is_core(&self) -> bool {
         let u = self.manifest_url.trim().trim_end_matches('/');
         u == Self::CINEMETA_MANIFEST
