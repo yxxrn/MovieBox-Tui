@@ -73,6 +73,10 @@ collapsible_if = "allow"
 manual_is_multiple_of = "allow"
 nonminimal_bool = "allow"
 
+# debug=full bikin target/debug tembus belasan GB (pdb + incremental); line-tables-only tetap simpan baris utk panic/backtrace
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 overflow-checks = true
 lto = true
