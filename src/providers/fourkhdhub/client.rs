@@ -105,26 +105,23 @@ impl FourKHdHubClient {
             let mirror_label = mirror.label.clone();
             let mirror_headers = mirror.headers.clone();
             resolve_tasks.push(async move {
-                let fetch = async {
-                    if mirror_url.contains("hubcloud.") {
-                        hubcloud::resolve(&client, &mirror_url, intent).await
-                    } else if mirror_url.contains("hubdrive.") {
-                        hubcloud::resolve_hubdrive(&client, &mirror_url, intent).await
-                    } else if mirror_url.contains("greenmotors.")
-                        || mirror_url.contains("greenmountmotors.")
-                    {
-                        hubcloud::resolve_greenmotors(&client, &mirror_url, intent).await
-                    } else {
-                        hubcloud::validate_playback_url(&mirror_url)
-                            .map(|url| vec![(url, mirror_label, mirror_headers)])
-                    }
-                };
-                tokio::time::timeout(std::time::Duration::from_millis(7000), fetch)
-                    .await
-                    .map_err(|_| {
-                        FourKHdHubError::NoPlayableMirror("mirror resolver timed out".into())
-                    })
-                    .and_then(|res| res)
+                // One retry: greenmotors->hubcloud->gamerxyt is 4 sequential
+                // hops; a single slow hop trips the 7s gate even when the
+                // mirror is healthy. Retry once before giving up on it.
+                let mut attempt =
+                    hubcloud_fetch(&client, &mirror_url, &mirror_label, &mirror_headers, intent)
+                        .await;
+                if attempt.is_err() {
+                    attempt = hubcloud_fetch(
+                        &client,
+                        &mirror_url,
+                        &mirror_label,
+                        &mirror_headers,
+                        intent,
+                    )
+                    .await;
+                }
+                attempt
             });
         }
 
@@ -327,10 +324,13 @@ impl FourKHdHubClient {
             Ok((final_url.to_string(), is_seekable))
         };
 
-        tokio::time::timeout(std::time::Duration::from_millis(3500), probe)
+        // CDN edge (valentine.guru) intermittently stalls a cold Range probe
+        // 10s+ while succeeding on retry — allow one slow first byte so a
+        // single stall doesn't kill an otherwise healthy 2160p mirror.
+        tokio::time::timeout(std::time::Duration::from_millis(12000), probe)
             .await
             .map_err(|_| {
-                FourKHdHubError::NoPlayableMirror("mirror preflight probe timed out (3.5s)".into())
+                FourKHdHubError::NoPlayableMirror("mirror preflight probe timed out (12s)".into())
             })?
     }
 
@@ -391,6 +391,31 @@ fn build_client() -> reqwest::Client {
                 }
             }))
     })
+}
+
+async fn hubcloud_fetch(
+    client: &reqwest::Client,
+    mirror_url: &str,
+    mirror_label: &str,
+    mirror_headers: &[(String, String)],
+    intent: ResolutionIntent,
+) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
+    let fetch = async {
+        if mirror_url.contains("hubcloud.") {
+            hubcloud::resolve(client, mirror_url, intent).await
+        } else if mirror_url.contains("hubdrive.") {
+            hubcloud::resolve_hubdrive(client, mirror_url, intent).await
+        } else if mirror_url.contains("greenmotors.") || mirror_url.contains("greenmountmotors.") {
+            hubcloud::resolve_greenmotors(client, mirror_url, intent).await
+        } else {
+            hubcloud::validate_playback_url(mirror_url)
+                .map(|url| vec![(url, mirror_label.to_string(), mirror_headers.to_vec())])
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(7000), fetch)
+        .await
+        .map_err(|_| FourKHdHubError::NoPlayableMirror("mirror resolver timed out".into()))
+        .and_then(|res| res)
 }
 
 #[cfg(test)]

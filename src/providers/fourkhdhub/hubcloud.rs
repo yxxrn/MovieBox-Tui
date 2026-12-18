@@ -49,6 +49,19 @@ pub async fn resolve(
             )
         })
         .collect::<Vec<_>>();
+    // Second PixelServer copy lives in `var pxl = "..."` JS, invisible to
+    // the anchor sweep. First anchor copy is often the expired one.
+    candidates.extend(
+        extract_script_pixeldrain_var_urls(&resolver_html)
+            .into_iter()
+            .map(|url| {
+                (
+                    score(&url, "PixelDrain", intent),
+                    url,
+                    "PixelDrain".to_string(),
+                )
+            }),
+    );
     candidates.extend(
         resolver
             .select(&SEL_LINKS)
@@ -259,6 +272,39 @@ fn extract_script_pixeldrain_urls(html: &str) -> Vec<String> {
     search_prefix("https://pixeldrain.com/u/");
     search_prefix("https://pixeldrain.dev/api/file/");
     search_prefix("https://pixeldrain.com/api/file/");
+    urls
+}
+
+/// The second PixelServer anchor lives only inside a JS string
+/// (`var pxl = "https://pixeldrain.dev/u/<id>"`), not as a clickable link,
+/// so the generic `a[href]` sweep misses it. The first anchor 404s (expired
+/// file); the script one is usually the live copy.
+fn extract_script_pixeldrain_var_urls(html: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut remainder = html;
+    while let Some(offset) = remainder.find("pixeldrain.dev/u/") {
+        // Only take occurrences inside `var pxl = "..."` assignments.
+        // (byte-safe window: floor to a char boundary first)
+        let mut window_start = offset.saturating_sub(40);
+        while !remainder.is_char_boundary(window_start) {
+            window_start += 1;
+        }
+        if !remainder[window_start..offset].contains("var pxl") {
+            remainder = &remainder[offset + 1..];
+            continue;
+        }
+        let start = remainder[..offset].rfind("https://").unwrap_or(0);
+        let candidate = &remainder[start..];
+        let end = candidate
+            .find(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '<' || c == '\\')
+            .unwrap_or(candidate.len());
+        if let Some(url) = pixeldrain_api_url(&candidate[..end])
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+        remainder = &candidate[end.min(candidate.len())..];
+    }
     urls
 }
 
@@ -621,5 +667,15 @@ mod tests {
 
         assert!(validate_greenmotors_url("https://greenmotors.net/v/1").is_ok());
         assert!(validate_greenmotors_url("https://greenmotors.evil.com/v/1").is_err());
+    }
+
+    #[test]
+    fn extracts_hidden_pixeldrain_var_copy() {
+        let snippet = r#"<a href="https://pixeldrain.dev/u/dead01">x</a><script>var pxl = "https://pixeldrain.dev/u/live02";</script>"#;
+        let urls = extract_script_pixeldrain_var_urls(snippet);
+        assert_eq!(
+            urls,
+            vec!["https://pixeldrain.dev/api/file/live02?download"]
+        );
     }
 }
