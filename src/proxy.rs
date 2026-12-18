@@ -18,6 +18,10 @@ const MAX_CACHED_SEGMENTS: usize = 24;
 const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FULL_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 const PREFETCH_LOOKAHEAD: u32 = 3;
+const DIRECT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const DIRECT_CACHE_MAX_CHUNKS: usize = 8192;
+const DIRECT_CACHE_PIN_HEAD_BYTES: u64 = 256 * 1024;
+const DIRECT_CACHE_PIN_TAIL_BYTES: u64 = 512 * 1024;
 
 type CachedSegment = (String, String, Arc<[u8]>);
 type CachedManifest = (String, Arc<[u8]>);
@@ -78,6 +82,161 @@ impl Drop for InFlightGuard {
     }
 }
 
+#[derive(Default)]
+struct DirectRangeState {
+    url: String,
+    content_type: String,
+    total_size: u64,
+    accepts_ranges: bool,
+    chunks: std::collections::BTreeMap<u64, Arc<[u8]>>,
+    order: std::collections::VecDeque<u64>,
+    cached_bytes: usize,
+}
+
+#[derive(Default)]
+struct DirectRangeCache {
+    state: Mutex<DirectRangeState>,
+}
+
+struct DirectCacheHit {
+    content_type: String,
+    total_size: u64,
+    req_start: u64,
+    req_end: u64,
+    next_offset: u64,
+    slices: Vec<(Arc<[u8]>, usize, usize)>,
+}
+
+impl DirectRangeCache {
+    fn record_meta(&self, url: &str, content_type: &str, total_size: u64, accepts_ranges: bool) {
+        if total_size == 0 {
+            return;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if st.url != url {
+            st.url = url.to_string();
+            st.content_type = content_type.to_string();
+            st.total_size = total_size;
+            st.accepts_ranges = accepts_ranges;
+            st.chunks.clear();
+            st.order.clear();
+            st.cached_bytes = 0;
+        } else {
+            if !content_type.is_empty() {
+                st.content_type = content_type.to_string();
+            }
+            st.total_size = total_size;
+            st.accepts_ranges |= accepts_ranges;
+        }
+    }
+
+    fn insert(&self, url: &str, offset: u64, data: &[u8]) {
+        if data.is_empty() || data.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if st.url != url || st.total_size == 0 {
+            return;
+        }
+        let end_exclusive = offset.saturating_add(data.len() as u64);
+        if let Some((&prev_start, prev)) = st.chunks.range(..=offset).next_back()
+            && prev_start.saturating_add(prev.len() as u64) >= end_exclusive
+        {
+            return;
+        }
+        // Maintain strictly increasing right endpoints so \`range(..=cursor).next_back()\`
+        // always yields the furthest-reaching entry covering \`cursor\`.
+        let dominated: Vec<u64> = st
+            .chunks
+            .range(offset..end_exclusive)
+            .filter(|&(&s, b)| s.saturating_add(b.len() as u64) <= end_exclusive)
+            .map(|(&s, _)| s)
+            .collect();
+        for key in dominated {
+            if let Some(removed) = st.chunks.remove(&key) {
+                st.cached_bytes = st.cached_bytes.saturating_sub(removed.len());
+            }
+        }
+        st.chunks.insert(offset, Arc::from(data));
+        st.order.push_back(offset);
+        st.cached_bytes = st.cached_bytes.saturating_add(data.len());
+
+        let tail_pin = st.total_size.saturating_sub(DIRECT_CACHE_PIN_TAIL_BYTES);
+        let mut scanned = 0usize;
+        while (st.cached_bytes > DIRECT_CACHE_MAX_BYTES
+            || st.chunks.len() > DIRECT_CACHE_MAX_CHUNKS)
+            && scanned < st.order.len()
+        {
+            scanned += 1;
+            let Some(cand) = st.order.pop_front() else {
+                break;
+            };
+            let pinned = cand < DIRECT_CACHE_PIN_HEAD_BYTES || cand >= tail_pin;
+            if pinned && st.cached_bytes <= DIRECT_CACHE_MAX_BYTES + 2 * 1024 * 1024 {
+                st.order.push_back(cand);
+                continue;
+            }
+            if let Some(removed) = st.chunks.remove(&cand) {
+                st.cached_bytes = st.cached_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn read_contiguous(
+        &self,
+        url: &str,
+        req_start: u64,
+        req_end: Option<u64>,
+    ) -> Option<DirectCacheHit> {
+        let st = self.state.lock().ok()?;
+        if st.url != url || !st.accepts_ranges || st.total_size == 0 || req_start >= st.total_size {
+            return None;
+        }
+        let end = req_end
+            .map(|e| e.min(st.total_size - 1))
+            .unwrap_or(st.total_size - 1);
+        if req_start > end {
+            return None;
+        }
+        let mut slices = Vec::new();
+        let mut cursor = req_start;
+        while cursor <= end {
+            let Some((&chunk_start, buf)) = st.chunks.range(..=cursor).next_back() else {
+                break;
+            };
+            let chunk_end_excl = chunk_start.saturating_add(buf.len() as u64);
+            if cursor >= chunk_end_excl {
+                break;
+            }
+            let rel_start = (cursor - chunk_start) as usize;
+            let avail = (chunk_end_excl - cursor) as usize;
+            let want = (end - cursor + 1).min(avail as u64) as usize;
+            slices.push((Arc::clone(buf), rel_start, rel_start + want));
+            cursor = cursor.saturating_add(want as u64);
+        }
+        if cursor == req_start {
+            return None;
+        }
+        Some(DirectCacheHit {
+            content_type: st.content_type.clone(),
+            total_size: st.total_size,
+            req_start,
+            req_end: end,
+            next_offset: cursor,
+            slices,
+        })
+    }
+}
+
+struct WarmedDirectStream {
+    url: String,
+    rx: tokio::sync::oneshot::Receiver<Result<reqwest::Response, String>>,
+}
+
 #[derive(Clone)]
 struct ProxyContext {
     proxy_port: u16,
@@ -90,6 +249,8 @@ struct ProxyContext {
     segment_cache: Arc<SegmentCache>,
     manifest_cache: Arc<Mutex<Option<CachedManifest>>>,
     extra_hosts: Arc<Mutex<Vec<String>>>,
+    warm_direct: Arc<tokio::sync::Mutex<Option<WarmedDirectStream>>>,
+    direct_cache: Arc<DirectRangeCache>,
 }
 struct ConnectionGuard {
     conns: Arc<AtomicUsize>,
@@ -178,12 +339,13 @@ pub fn spawn_sidecar(
             format!("proxy sidecar returned unexpected output: {line:?}")
         })?;
 
-    let proxy_path = if let Some(rest) = target_url.strip_prefix("https://") {
+    let encoded_target = encode_proxy_path_only(target_url);
+    let proxy_path = if let Some(rest) = encoded_target.strip_prefix("https://") {
         format!("/https/{rest}")
-    } else if let Some(rest) = target_url.strip_prefix("http://") {
+    } else if let Some(rest) = encoded_target.strip_prefix("http://") {
         format!("/http/{rest}")
     } else {
-        format!("/https/{target_url}")
+        format!("/https/{encoded_target}")
     };
 
     Ok((
@@ -230,9 +392,9 @@ pub async fn run_sidecar(
         return;
     }
 
+    let is_dash = crate::player::is_dash_url(&target_url);
     let client = crate::net::build_http_client(|| {
-        crate::net::http_client_builder_base()
-            .http1_only()
+        let mut builder = crate::net::http_client_builder_base()
             .pool_max_idle_per_host(16)
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -249,7 +411,15 @@ pub async fn run_sidecar(
                 } else {
                     attempt.follow()
                 }
-            }))
+            }));
+        // DASH splits segments into 16 parallel 95KB range fetches that benefit
+        // from distinct HTTP/1.1 TCP sockets. Direct MKV/MP4 streams use ALPN
+        // HTTP/2 when supported so seeks & audio-track switches reuse the warm
+        // TLS connection via RST_STREAM without a cold TCP+TLS handshake.
+        if is_dash {
+            builder = builder.http1_only();
+        }
+        builder
     });
 
     let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -296,13 +466,49 @@ pub async fn run_sidecar(
         segment_cache: Arc::new(SegmentCache::default()),
         manifest_cache: Arc::new(Mutex::new(None)),
         extra_hosts: Arc::new(Mutex::new(Vec::new())),
+        warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+        direct_cache: Arc::new(DirectRangeCache::default()),
     };
 
-    if crate::player::is_dash_url(&target_url) {
+    if is_dash {
         let warm_ctx = ctx.clone();
         let warm_url = target_url.clone();
         tokio::spawn(async move {
             warmup_dash_sidecar(&warm_ctx, &warm_url).await;
+        });
+    } else if is_safe_proxy_url(&target_url) {
+        // Pre-connect and start GET Range: bytes=0- in parallel while the
+        // player process boots (200-400ms on Windows). MPC-HC's Lavf opens
+        // Range: bytes=0- as its first request and claims this live response
+        // with zero extra upstream concurrency.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let warm_url = encode_proxy_path_only(&target_url);
+        {
+            let mut guard = ctx.warm_direct.lock().await;
+            *guard = Some(WarmedDirectStream {
+                url: warm_url.clone(),
+                rx,
+            });
+        }
+        let warm_client = ctx.client.clone();
+        let warm_headers = Arc::clone(&ctx.auth_headers);
+        let warm_slot = Arc::clone(&ctx.warm_direct);
+        tokio::spawn(async move {
+            let res = send_upstream_with_retry(
+                &warm_client,
+                "GET",
+                &warm_url,
+                &warm_headers,
+                true,
+                Some("bytes=0-"),
+            )
+            .await;
+            let _ = tx.send(res);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut guard = warm_slot.lock().await;
+            if guard.as_ref().is_some_and(|w| w.url == warm_url) {
+                *guard = None;
+            }
         });
     }
     loop {
@@ -643,32 +849,256 @@ async fn handle_connection(
             }
         }
 
-        let mut req = match method {
-            "HEAD" => client.head(&target_url),
-            _ => client.get(&target_url),
-        };
-
-        for (name, val) in auth_headers {
-            if should_forward_header(forward_all_headers, name) {
-                req = req.header(name.as_str(), val.as_str());
+        // Serve recently streamed byte ranges directly from RAM (24 MiB rolling
+        // cache with pinned MKV header/EOF cues) and pre-open the upstream
+        // continuation in parallel. Makes MPC-HC audio-track switches and short
+        // seeks instant instead of waiting on a cold reconnect & re-download.
+        if method == "GET"
+            && !is_subtitle_url(&target_url)
+            && !crate::player::is_dash_url(&target_url)
+            && let Some(range_str) = range_header.as_deref()
+            && let Some((req_start, req_end_opt)) = parse_open_or_closed_range_u64(range_str)
+            && let Some(hit) = ctx
+                .direct_cache
+                .read_contiguous(&target_url, req_start, req_end_opt)
+        {
+            // Drop any unclaimed opening warm stream before serving a seek.
+            if req_start > 0
+                && let Ok(mut guard) = ctx.warm_direct.try_lock()
+            {
+                *guard = None;
             }
-        }
-        if let Some(range) = range_header {
-            req = req.header("Range", range);
-        }
-        let upstream_res = match req.send().await {
-            Ok(res) => res,
-            Err(e) => {
-                let body = format!("Gateway Error: {e}");
-                let response = format!(
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                writer.write_all(response.as_bytes()).await?;
-                writer.flush().await?;
+            let total_resp_len = hit.req_end - hit.req_start + 1;
+            let keep_alive = !client_close;
+            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+            let ct = if hit.content_type.is_empty() {
+                "application/octet-stream"
+            } else {
+                hit.content_type.as_str()
+            };
+            let need_continuation = hit.next_offset <= hit.req_end;
+            let cont_handle = if need_continuation {
+                let cont_range = if req_end_opt.is_none() {
+                    format!("bytes={}-", hit.next_offset)
+                } else {
+                    format!("bytes={}-{}", hit.next_offset, hit.req_end)
+                };
+                let c_client = client.clone();
+                let c_url = target_url.clone();
+                let c_headers = Arc::clone(&ctx.auth_headers);
+                Some(tokio::spawn(async move {
+                    send_upstream_with_retry(
+                        &c_client,
+                        "GET",
+                        &c_url,
+                        &c_headers,
+                        forward_all_headers,
+                        Some(&cont_range),
+                    )
+                    .await
+                }))
+            } else {
+                None
+            };
+
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nContent-Length: {total_resp_len}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n",
+                hit.req_start, hit.req_end, hit.total_size
+            );
+            if writer.write_all(hdr.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+                if let Some(h) = cont_handle {
+                    h.abort();
+                }
                 return Ok(());
             }
+            for (buf, s, e) in hit.slices {
+                if writer.write_all(&buf[s..e]).await.is_err() {
+                    if let Some(h) = cont_handle {
+                        h.abort();
+                    }
+                    return Ok(());
+                }
+            }
+            if writer.flush().await.is_err() {
+                if let Some(h) = cont_handle {
+                    h.abort();
+                }
+                return Ok(());
+            }
+            if let Some(mut handle) = cont_handle {
+                let cont_res = if !keep_alive {
+                    tokio::select! {
+                        res = &mut handle => res,
+                        _ = wait_client_eof(&mut buf_reader) => {
+                            handle.abort();
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    handle.await
+                };
+                let Ok(Ok(upstream_cont)) = cont_res else {
+                    return Ok(());
+                };
+                let valid_offset = upstream_cont.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    && upstream_cont
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_start_end_u64)
+                        .is_some_and(|(rs, _)| rs == hit.next_offset);
+                if !valid_offset {
+                    return Ok(());
+                }
+                let ok = stream_response_body(
+                    upstream_cont,
+                    &mut writer,
+                    &mut buf_reader,
+                    !keep_alive,
+                    Some((&ctx.direct_cache, &target_url, hit.next_offset)),
+                )
+                .await?;
+                if !ok || !keep_alive {
+                    return Ok(());
+                }
+                continue;
+            }
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let range_is_open_start = range_header
+            .as_deref()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("bytes=0-"));
+        let warmed_res = if method == "GET" {
+            let claimed = {
+                let mut guard = ctx.warm_direct.lock().await;
+                if guard.as_ref().is_some_and(|w| w.url == target_url) {
+                    if range_is_open_start {
+                        guard.take()
+                    } else {
+                        // Drop unclaimed warm connection before opening a
+                        // different range so strict R2 buckets never see two
+                        // concurrent streams.
+                        *guard = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(warm) = claimed {
+                match warm.rx.await {
+                    Ok(Ok(res)) if res.status().is_success() => Some(res),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
+
+        let upstream_res = if let Some(res) = warmed_res {
+            res
+        } else {
+            match send_upstream_with_retry(
+                client,
+                method,
+                &target_url,
+                auth_headers,
+                forward_all_headers,
+                range_header.as_deref(),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    let body = format!("Gateway Error: {e}");
+                    let response = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    writer.write_all(response.as_bytes()).await?;
+                    writer.flush().await?;
+                    return Ok(());
+                }
+            }
+        };
+
+        // S3/R2 AWS4-presigned URLs are signed exclusively for GET and return
+        // 403/405/501 to HEAD. Synthesize a clean HEAD response from a 1-byte
+        // Range GET so players probing metadata never fail with 403.
+        if method == "HEAD"
+            && matches!(
+                upstream_res.status(),
+                reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    | reqwest::StatusCode::NOT_IMPLEMENTED
+            )
+        {
+            drop(upstream_res);
+            if let Ok(probe_res) = send_upstream_with_retry(
+                client,
+                "GET",
+                &target_url,
+                auth_headers,
+                forward_all_headers,
+                Some("bytes=0-0"),
+            )
+            .await
+                && probe_res.status().is_success()
+            {
+                let total_len = probe_res
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total_u64)
+                    .or_else(|| {
+                        (probe_res.status() == reqwest::StatusCode::OK)
+                            .then(|| probe_res.content_length())
+                            .flatten()
+                    });
+                let ct = probe_res
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream");
+                let accept_ranges = probe_res.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    || probe_res
+                        .headers()
+                        .get(reqwest::header::ACCEPT_RANGES)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+                let keep_alive = !client_close && total_len.is_some();
+                let mut hdr = String::from("HTTP/1.1 200 OK\r\n");
+                hdr.push_str(&format!("Content-Type: {ct}\r\n"));
+                if let Some(len) = total_len {
+                    hdr.push_str(&format!("Content-Length: {len}\r\n"));
+                }
+                if accept_ranges {
+                    hdr.push_str("Accept-Ranges: bytes\r\n");
+                }
+                hdr.push_str(if keep_alive {
+                    "Connection: keep-alive\r\n\r\n"
+                } else {
+                    "Connection: close\r\n\r\n"
+                });
+                writer.write_all(hdr.as_bytes()).await?;
+                writer.flush().await?;
+                if !keep_alive {
+                    return Ok(());
+                }
+                continue;
+            }
+            let response =
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            writer.write_all(response.as_bytes()).await?;
+            writer.flush().await?;
+            return Ok(());
+        }
 
         let status = upstream_res.status();
 
@@ -676,7 +1106,7 @@ async fn handle_connection(
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok());
+            .and_then(|s| s.parse::<u64>().ok());
 
         let is_dash_manifest = crate::player::is_dash_url(&target_url)
             || upstream_res
@@ -686,7 +1116,8 @@ async fn handle_connection(
                 .map(|ct| ct.contains("dash+xml") || ct.contains("xml"))
                 .unwrap_or(false);
 
-        let within_manifest_limit = content_length.is_none_or(|len| len <= MAX_MANIFEST_BYTES);
+        let within_manifest_limit =
+            content_length.is_none_or(|len| len <= MAX_MANIFEST_BYTES as u64);
 
         if is_dash_manifest && status.is_success() && within_manifest_limit {
             let manifest_bytes = upstream_res.bytes().await?;
@@ -757,27 +1188,61 @@ async fn handle_connection(
             format_proxy_response_headers(upstream_res.headers(), &target_url, keep_alive);
         writer.write_all(&headers_bytes).await?;
         writer.flush().await?;
-        let mut stream = upstream_res.bytes_stream();
-        loop {
-            let chunk_result =
-                tokio::time::timeout(Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS), stream.next())
-                    .await;
-            match chunk_result {
-                Ok(Some(Ok(chunk))) => {
-                    writer.write_all(&chunk).await?;
-                    writer.flush().await?;
-                }
-                Ok(Some(Err(e))) => return Err(Box::new(e)),
-                Ok(None) => break,
-                Err(_elapsed) => {
-                    writer.flush().await?;
-                    return Ok(());
-                }
+        if method == "HEAD" {
+            if !keep_alive {
+                return Ok(());
             }
+            continue;
         }
-        writer.flush().await?;
+        let cache_offset = if method == "GET" && !is_subtitle_url(&target_url) {
+            let ct = upstream_res
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream");
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let cr = upstream_res
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok());
+                if let Some((start, _)) = cr.and_then(parse_content_range_start_end_u64)
+                    && let Some(total) = cr.and_then(parse_content_range_total_u64)
+                {
+                    ctx.direct_cache.record_meta(&target_url, ct, total, true);
+                    Some(start)
+                } else {
+                    None
+                }
+            } else if status == reqwest::StatusCode::OK
+                && range_header.is_none()
+                && let Some(total) = content_length
+            {
+                let accepts = upstream_res
+                    .headers()
+                    .get(reqwest::header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+                ctx.direct_cache
+                    .record_meta(&target_url, ct, total, accepts);
+                Some(0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        if !keep_alive {
+        let cache_sink = cache_offset.map(|off| (&ctx.direct_cache, target_url.as_str(), off));
+        let completed = stream_response_body(
+            upstream_res,
+            &mut writer,
+            &mut buf_reader,
+            !keep_alive,
+            cache_sink,
+        )
+        .await?;
+
+        if !completed || !keep_alive {
             return Ok(());
         }
     }
@@ -957,6 +1422,199 @@ fn next_dash_segment_urls(url: &str, count: u32) -> Vec<String> {
 fn parse_content_range_total(header_val: &str) -> Option<usize> {
     let (_, total_str) = header_val.trim().split_once('/')?;
     total_str.trim().parse::<usize>().ok()
+}
+
+fn parse_content_range_total_u64(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().split_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+fn parse_content_range_start_end_u64(header_val: &str) -> Option<(u64, u64)> {
+    let spec = header_val.trim().strip_prefix("bytes ")?;
+    let (range, _) = spec.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse::<u64>().ok()?,
+        end.trim().parse::<u64>().ok()?,
+    ))
+}
+
+fn parse_open_or_closed_range_u64(header_val: &str) -> Option<(u64, Option<u64>)> {
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = if end_str.trim().is_empty() {
+        None
+    } else {
+        Some(end_str.trim().parse::<u64>().ok()?)
+    };
+    if let Some(e) = end
+        && start > e
+    {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn is_subtitle_url(url: &str) -> bool {
+    let clean = url
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    clean.ends_with(".srt") || clean.ends_with(".vtt")
+}
+
+async fn wait_client_eof(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) {
+    loop {
+        match reader.fill_buf().await {
+            Ok(&[]) | Err(_) => return,
+            Ok(buf) => {
+                let len = buf.len();
+                reader.consume(len);
+            }
+        }
+    }
+}
+
+async fn stream_response_body(
+    upstream_res: reqwest::Response,
+    writer: &mut tokio::io::BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+    buf_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    watch_client_eof: bool,
+    mut cache_sink: Option<(&Arc<DirectRangeCache>, &str, u64)>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let mut stream = upstream_res.bytes_stream();
+    loop {
+        let next_chunk = if watch_client_eof {
+            tokio::select! {
+                chunk = tokio::time::timeout(
+                    Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS),
+                    stream.next(),
+                ) => chunk,
+                _ = wait_client_eof(buf_reader) => {
+                    return Ok(false);
+                }
+            }
+        } else {
+            tokio::time::timeout(Duration::from_secs(CHUNK_IDLE_TIMEOUT_SECS), stream.next()).await
+        };
+        match next_chunk {
+            Ok(Some(Ok(chunk))) => {
+                if let Some((cache, url, ref mut offset)) = cache_sink {
+                    cache.insert(url, *offset, &chunk);
+                    *offset = offset.saturating_add(chunk.len() as u64);
+                }
+                if writer.write_all(&chunk).await.is_err() || writer.flush().await.is_err() {
+                    return Ok(false);
+                }
+            }
+            Ok(Some(Err(e))) => return Err(Box::new(e)),
+            Ok(None) => break,
+            Err(_elapsed) => {
+                let _ = writer.flush().await;
+                return Ok(false);
+            }
+        }
+    }
+    writer.flush().await?;
+    Ok(true)
+}
+
+fn encode_proxy_path_only(raw_url: &str) -> String {
+    let (before_query, query_and_frag) = match raw_url.find(['?', '#']) {
+        Some(idx) => (&raw_url[..idx], &raw_url[idx..]),
+        None => (raw_url, ""),
+    };
+    let mut out = String::with_capacity(raw_url.len() + 16);
+    for ch in before_query.chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '"' => out.push_str("%22"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '{' => out.push_str("%7B"),
+            '}' => out.push_str("%7D"),
+            '|' => out.push_str("%7C"),
+            '\\' => out.push_str("%5C"),
+            '^' => out.push_str("%5E"),
+            '\x60' => out.push_str("%60"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str(query_and_frag);
+    out
+}
+
+fn is_retryable_upstream_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+async fn send_upstream_with_retry(
+    client: &reqwest::Client,
+    method: &str,
+    target_url: &str,
+    auth_headers: &[(String, String)],
+    forward_all_headers: bool,
+    range_header: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    const BACKOFFS: [Option<u64>; 3] = [Some(250), Some(600), None];
+    for backoff_ms in BACKOFFS {
+        let mut req = match method {
+            "HEAD" => client.head(target_url),
+            _ => client.get(target_url),
+        };
+        for (name, val) in auth_headers {
+            if should_forward_header(forward_all_headers, name) {
+                req = req.header(name.as_str(), val.as_str());
+            }
+        }
+        if let Some(range) = range_header {
+            req = req.header("Range", range);
+        }
+        match req.send().await {
+            Ok(res) => {
+                if let Some(default_wait) = backoff_ms
+                    && is_retryable_upstream_status(res.status())
+                {
+                    let wait_ms = res
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| secs.saturating_mul(1000).clamp(100, 1500))
+                        .unwrap_or(default_wait);
+                    drop(res);
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                return Ok(res);
+            }
+            Err(err) => {
+                if let Some(wait_ms) = backoff_ms
+                    && !err.is_builder()
+                {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                return Err(err.to_string());
+            }
+        }
+    }
+    Err("upstream retries exhausted".to_string())
 }
 
 fn parse_content_range_start_end(header_val: &str) -> Option<(usize, usize)> {
@@ -1291,6 +1949,11 @@ fn format_proxy_response_headers(
         }
     }
 
+    if headers.contains_key(reqwest::header::CONTENT_RANGE)
+        && !headers.contains_key(reqwest::header::ACCEPT_RANGES)
+    {
+        out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
+    }
     if is_srt {
         out.extend_from_slice(b"Content-Type: application/x-subrip\r\n");
     } else if is_vtt {
@@ -2202,6 +2865,8 @@ mod tests {
             segment_cache: Arc::new(SegmentCache::default()),
             manifest_cache: Arc::new(Mutex::new(None)),
             extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache: Arc::new(DirectRangeCache::default()),
         };
 
         warmup_dash_sidecar(&ctx, &target_url).await;
@@ -2267,5 +2932,315 @@ mod tests {
                 .host()
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn test_encode_proxy_path_only_encodes_brackets_without_touching_query() {
+        let raw = "https://cdn.example.com/path/Avengers (2018) [Org Hindi].mkv?X-Amz-Signature=abc+123&k=[raw]";
+        let encoded = encode_proxy_path_only(raw);
+        assert_eq!(
+            encoded,
+            "https://cdn.example.com/path/Avengers%20(2018)%20%5BOrg%20Hindi%5D.mkv?X-Amz-Signature=abc+123&k=[raw]"
+        );
+    }
+
+    #[test]
+    fn test_format_proxy_response_headers_synthesizes_accept_ranges_on_content_range() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("content-type", "video/x-matroska".parse().unwrap());
+        headers.insert("content-length", "8192".parse().unwrap());
+        headers.insert("content-range", "bytes 0-8191/8403900327".parse().unwrap());
+        let out = String::from_utf8(format_proxy_response_headers(
+            &headers,
+            "https://worker.example.com/video.mkv",
+            true,
+        ))
+        .unwrap();
+        assert!(out.contains("Accept-Ranges: bytes"));
+    }
+
+    #[tokio::test]
+    async fn test_proxy_retries_transient_429_and_synthesizes_head_from_range_get() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_attempts = Arc::clone(&get_attempts);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let attempts = Arc::clone(&up_attempts);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HEAD ") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if req.contains("bytes=0-0") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-0/8403900327\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX",
+                            )
+                            .await;
+                    } else {
+                        let count = attempts.fetch_add(1, Ordering::Relaxed);
+                        if count == 0 {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                                )
+                                .await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-3/8403900327\r\nContent-Length: 4\r\nConnection: close\r\n\r\nMKV!",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let ctx = ProxyContext {
+            proxy_port: proxy_addr.port(),
+            token: "tok".to_string(),
+            client: crate::net::http_client_builder_base().build().unwrap(),
+            auth_headers: Arc::new(Vec::new()),
+            target_host: Some(up_addr.to_string()),
+            subtitle_url: None,
+            max_height: None,
+            segment_cache: Arc::new(SegmentCache::default()),
+            manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache: Arc::new(DirectRangeCache::default()),
+        };
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, &c).await;
+                });
+            }
+        });
+
+        // 1. HEAD should transparently fall back to 1-byte Range GET -> 200 OK with full Content-Length
+        let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
+        s1.write_all(
+            format!(
+                "HEAD /tok/http/{up_addr}/movie.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out1 = Vec::new();
+        s1.read_to_end(&mut out1).await.unwrap();
+        let text1 = String::from_utf8_lossy(&out1);
+        assert!(text1.starts_with("HTTP/1.1 200 OK\r\n"), "got: {text1}");
+        assert!(text1.contains("Content-Length: 8403900327"), "got: {text1}");
+        assert!(text1.contains("Accept-Ranges: bytes"), "got: {text1}");
+        assert!(
+            text1.ends_with("\r\n\r\n"),
+            "HEAD must have empty body: {text1}"
+        );
+
+        // 2. GET with transient upstream 429 should retry and return 206 + body
+        let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
+        s2.write_all(
+            format!(
+                "GET /tok/http/{up_addr}/movie.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out2 = Vec::new();
+        s2.read_to_end(&mut out2).await.unwrap();
+        let text2 = String::from_utf8_lossy(&out2);
+        assert!(
+            text2.starts_with("HTTP/1.1 206 Partial Content\r\n"),
+            "got: {text2}"
+        );
+        assert!(text2.contains("Accept-Ranges: bytes"), "got: {text2}");
+        assert!(text2.ends_with("\r\n\r\nMKV!"), "got: {text2}");
+        assert_eq!(get_attempts.load(Ordering::Relaxed), 2);
+
+        proxy_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_direct_range_cache_serves_audio_switch_seek_and_continues_from_upstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Arc<Vec<u8>> = Arc::new((0..(64 * 1024)).map(|i| (i % 251) as u8).collect());
+        let seen_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_payload = Arc::clone(&payload);
+        let up_ranges = Arc::clone(&seen_ranges);
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&up_payload);
+                let ranges = Arc::clone(&up_ranges);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut range_hdr = String::new();
+                    for line in req.lines() {
+                        if let Some(v) = line
+                            .strip_prefix("Range: ")
+                            .or_else(|| line.strip_prefix("range: "))
+                        {
+                            range_hdr = v.trim().to_string();
+                        }
+                    }
+                    ranges.lock().unwrap().push(range_hdr.clone());
+                    let total = data.len();
+                    let (start, end) = parse_open_or_closed_range_u64(&range_hdr)
+                        .map(|(s, e)| {
+                            (
+                                s as usize,
+                                e.map(|x| (x as usize).min(total - 1)).unwrap_or(total - 1),
+                            )
+                        })
+                        .unwrap_or((0, total - 1));
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let ctx = ProxyContext {
+            proxy_port: proxy_addr.port(),
+            token: "tok".to_string(),
+            client: crate::net::http_client_builder_base().build().unwrap(),
+            auth_headers: Arc::new(Vec::new()),
+            target_host: Some(up_addr.to_string()),
+            subtitle_url: None,
+            max_height: None,
+            segment_cache: Arc::new(SegmentCache::default()),
+            manifest_cache: Arc::new(Mutex::new(None)),
+            extra_hosts: Arc::new(Mutex::new(Vec::new())),
+            warm_direct: Arc::new(tokio::sync::Mutex::new(None)),
+            direct_cache: Arc::new(DirectRangeCache::default()),
+        };
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c = ctx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(sock, &c).await;
+                });
+            }
+        });
+
+        // 1. Initial read of first 32 KiB populates DirectRangeCache
+        let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
+        s1.write_all(
+            format!(
+                "GET /tok/http/{up_addr}/dual_audio.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=0-32767\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out1 = Vec::new();
+        s1.read_to_end(&mut out1).await.unwrap();
+        let body1 = &out1[out1.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..];
+        assert_eq!(body1, &payload[0..32768]);
+
+        // 2. Full cache hit (e.g. MKV header re-read): zero extra upstream requests
+        let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
+        s2.write_all(
+            format!(
+                "GET /tok/http/{up_addr}/dual_audio.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=1024-8191\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out2 = Vec::new();
+        s2.read_to_end(&mut out2).await.unwrap();
+        let body2 = &out2[out2.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..];
+        assert_eq!(body2, &payload[1024..8192]);
+        assert_eq!(seen_ranges.lock().unwrap().len(), 1);
+
+        // 3. Simulated audio-track switch: Lavf re-seeks to offset 10000 (mid-cache)
+        //    with open-ended Range: bytes=10000-. Proxy must serve 10000..32768
+        //    from RAM and seamlessly request only bytes=32768- from upstream!
+        let mut s3 = TcpStream::connect(proxy_addr).await.unwrap();
+        s3.write_all(
+            format!(
+                "GET /tok/http/{up_addr}/dual_audio.mkv HTTP/1.1\r\nHost: {proxy_addr}\r\nRange: bytes=10000-\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out3 = Vec::new();
+        s3.read_to_end(&mut out3).await.unwrap();
+        let hdr_end = out3.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr3 = String::from_utf8_lossy(&out3[..hdr_end]);
+        let body3 = &out3[hdr_end + 4..];
+        assert!(
+            hdr3.contains("Content-Range: bytes 10000-65535/65536"),
+            "got: {hdr3}"
+        );
+        assert_eq!(body3, &payload[10000..]);
+        let recorded = seen_ranges.lock().unwrap().clone();
+        assert_eq!(recorded, vec!["bytes=0-32767", "bytes=32768-"]);
+
+        proxy_task.abort();
+        up_task.abort();
+    }
+
+    #[test]
+    fn test_direct_range_cache_handles_reverse_overlapping_inserts() {
+        let cache = DirectRangeCache::default();
+        let url = "https://cdn.example.com/movie.mkv";
+        cache.record_meta(url, "video/x-matroska", 65536, true);
+        let full: Vec<u8> = (0..32768).map(|i| (i % 199) as u8).collect();
+        // Insert narrow inner chunk first, then wider outer chunk covering it.
+        cache.insert(url, 4096, &full[4096..8192]);
+        cache.insert(url, 0, &full[0..32768]);
+        let hit = cache
+            .read_contiguous(url, 10000, Some(20000))
+            .expect("must hit after wider chunk dominates narrow inner chunk");
+        assert_eq!(hit.next_offset, 20001);
+        let collected: Vec<u8> = hit
+            .slices
+            .iter()
+            .flat_map(|(b, s, e)| b[*s..*e].iter().copied())
+            .collect();
+        assert_eq!(collected, &full[10000..=20000]);
     }
 }
