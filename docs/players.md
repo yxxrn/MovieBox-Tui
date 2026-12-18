@@ -1,6 +1,6 @@
 # Players
 
-MovieBox-TUI delegates playback to external media players (`mpv`, `IINA`, `VLC`, or Android intent players).
+MovieBox-TUI delegates playback to external media players (`mpv`, `IINA`, `VLC`, `MPC-HC`, or Android intent players).
 
 ## Detection Order
 
@@ -10,8 +10,8 @@ Players are detected in priority order and cached across runs:
   - Searches `/Applications`, `~/Applications`, Homebrew, MacPorts, Nix, and native CLI tools.
 - **Linux**: `MPV` → `VLC`
   - Searches `$PATH`, `~/.local/bin`, Flatpak exports (`io.mpv.Mpv`, `org.videolan.VLC`), and Snap.
-- **Windows**: `MPV` → `VLC`
-  - Searches `%LOCALAPPDATA%`, `Program Files`, WinGet packages, Scoop shims, Chocolatey, and Windows Registry `App Paths`.
+- **Windows**: `MPC-HC` → `MPV` → `VLC`
+  - Searches `%LOCALAPPDATA%`, `Program Files` (including `MPC-HC` and `K-Lite Codec Pack\MPC-HC64`), WinGet packages, Scoop shims, Chocolatey, and Windows Registry `App Paths`.
 - **Android / Termux**: `Android Intent` (headless CLI) or `MPV` → `VLC` → `Android Intent` (graphical X11/Wayland desktop)
   - In headless terminal environments without an active display server, dispatches directly to external Android media apps via `termux-open` or `am start`.
   - In graphical environments with an active display server (`$DISPLAY` or `$WAYLAND_DISPLAY`, such as Xfce in udroid/PRoot or Termux:X11), native desktop players (`MPV`/`VLC`) take priority over Android intents. Unconfigured sessions resolve players dynamically, and desktop displays bypass legacy saved Android defaults unless overridden by `MOVIEBOX_PLAYER`.
@@ -37,6 +37,13 @@ vlc --width=W --height=H --no-one-instance --network-caching=3000 --file-caching
 - Maps headers to `--http-user-agent` and `--http-referrer`.
 - Routes cookie-authenticated and DASH `.mpd` streams through the local `StreamRelay` proxy (`127.0.0.1:<port>`) with persistent HTTP/1.1 connections and resolution representation capping.
 - Pre-downloads remote subtitles to temporary storage and passes `--sub-file=<path>` using native Windows backslash separators (`C:\...`) on Windows and `--no-one-instance` on Windows/Linux so existing VLC instances do not strip CLI flags over IPC.
+
+### MPC-HC (Windows)
+```bash
+mpc-hc64.exe [/sub <path>] <url>
+```
+- Never receives `/ref` or `/ua` (unrecognized by K-Lite/clsid builds, which open the help window instead of playing) and never receives an empty `/sub ""`.
+- Routes streams carrying headers (`Referer`, `User-Agent`, `Cookie`, etc.) or DASH `.mpd` manifests through the local `StreamRelay` sidecar proxy (`127.0.0.1:<port>`), which injects headers upstream.
 
 ### IINA (macOS)
 ```bash

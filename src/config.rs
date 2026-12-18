@@ -26,6 +26,7 @@ pub struct Config {
     pub download_dir: Option<String>,
     pub vlc_path: Option<String>,
     pub mpv_path: Option<String>,
+    pub mpc_path: Option<String>,
     pub iina_path: Option<String>,
 }
 impl Default for Config {
@@ -49,6 +50,7 @@ impl Default for Config {
             download_dir: None,
             vlc_path: None,
             mpv_path: None,
+            mpc_path: None,
             iina_path: None,
         }
     }

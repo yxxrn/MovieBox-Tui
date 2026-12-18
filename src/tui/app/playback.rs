@@ -313,6 +313,7 @@ impl App {
                 let custom_path = match self.state.default_player.as_deref() {
                     Some("vlc") => self.state.vlc_path.as_deref(),
                     Some("mpv") => self.state.mpv_path.as_deref(),
+                    Some("mpc") => self.state.mpc_path.as_deref(),
                     Some("iina") => self.state.iina_path.as_deref(),
                     _ => None,
                 };
@@ -329,7 +330,7 @@ impl App {
                 } else {
                     (
                         "No Media Player",
-                        "No supported media player (mpv, IINA, VLC) found.".to_string(),
+                        "No supported media player (mpv, IINA, VLC, MPC-HC) found.".to_string(),
                     )
                 };
                 self.state.notify(NotificationKind::Error, title, message);
@@ -493,6 +494,7 @@ impl App {
                 !name.eq_ignore_ascii_case("referer") && !name.eq_ignore_ascii_case("user-agent")
             });
             let eager_proxy = is_dash
+                || (matches!(kind, crate::tui::state::PlayerKind::Mpc) && !headers.is_empty())
                 || (matches!(kind, crate::tui::state::PlayerKind::Vlc) && has_extra_headers)
                 || (is_android && !headers.is_empty());
             let sidecar_sub = if is_android {
@@ -923,6 +925,7 @@ impl App {
                                 kind,
                                 crate::tui::state::PlayerKind::Iina
                                     | crate::tui::state::PlayerKind::Vlc
+                                    | crate::tui::state::PlayerKind::Mpc
                             )
                             && start_time.elapsed() < std::time::Duration::from_secs(3);
                         if !is_android

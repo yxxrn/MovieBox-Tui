@@ -462,7 +462,7 @@ fn run_doctor() {
     println!("log_file: {}", moviebox_tui::logging::display_path());
     let players = moviebox_tui::player::detect();
     if players.is_empty() {
-        println!("players: none detected (install mpv or vlc)");
+        println!("players: none detected (install mpv, vlc, or mpc-hc)");
     } else {
         let names: Vec<&str> = players.iter().map(|p| p.label()).collect();
         println!("players: {}", names.join(", "));
@@ -516,9 +516,10 @@ async fn main() -> std::io::Result<()> {
             println!(
                 "    MOVIEBOX_THEME          Theme name (e.g. catppuccin, dracula, nord, etc.)"
             );
-            println!("    MOVIEBOX_PLAYER         Preferred player (mpv, iina, vlc, android)");
+            println!("    MOVIEBOX_PLAYER         Preferred player (mpv, iina, vlc, mpc, android)");
             println!("    MOVIEBOX_MPV_PATH       Custom mpv binary path");
             println!("    MOVIEBOX_VLC_PATH       Custom vlc binary path");
+            println!("    MOVIEBOX_MPC_PATH       Custom mpc-hc binary path");
             println!("    MOVIEBOX_IINA_PATH      Custom iina-cli binary path");
             println!("    MOVIEBOX_ANDROID_PLAYER_PATH Custom Android opener binary path");
             println!("    MOVIEBOX_FOURKHDHUB_URL Custom 4KHDHub base URL");
