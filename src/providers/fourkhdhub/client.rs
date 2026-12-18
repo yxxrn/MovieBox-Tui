@@ -307,6 +307,9 @@ impl FourKHdHubClient {
             // `bytes=0-8191` falsely succeed on Google Drive workers.dev links
             // whose download quota is exceeded, causing immediate HTTP 403 once
             // the player opens the stream.
+            let is_r2 = url
+                .to_ascii_lowercase()
+                .contains("r2.cloudflarestorage.com");
             let mut request = self
                 .client
                 .get(url)
@@ -314,7 +317,23 @@ impl FourKHdHubClient {
             for (name, value) in headers {
                 request = request.header(name, value);
             }
-            let response = check_preflight_status(request.send().await?).await?;
+            let first_resp = request.send().await?;
+            let raw_response =
+                if is_r2 && first_resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    drop(first_resp);
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    let mut retry_req = self
+                        .client
+                        .get(url)
+                        .header(reqwest::header::RANGE, "bytes=0-");
+                    for (name, value) in headers {
+                        retry_req = retry_req.header(name, value);
+                    }
+                    retry_req.send().await?
+                } else {
+                    first_resp
+                };
+            let response = check_preflight_status(raw_response).await?;
             let is_seekable = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
             let final_url = response.url().clone();
             hubcloud::validate_playback_url(final_url.as_str())?;
@@ -384,6 +403,34 @@ impl FourKHdHubClient {
                 return Ok((wrapped_final.to_string(), wrapped_seekable));
             }
             validate_media_response(response, &content_type).await?;
+            // Cloudflare workers.dev Drive proxies rotate service accounts per
+            // request; a quota-exhausted file can succeed ~10% of the time on a
+            // single probe then immediately 403 once the player opens it. Verify
+            // a second offset before declaring a workers.dev link playable.
+            if final_url
+                .host_str()
+                .is_some_and(|h| h.to_ascii_lowercase().ends_with(".workers.dev"))
+            {
+                let mut confirm = self
+                    .client
+                    .get(final_url.as_str())
+                    .header(reqwest::header::RANGE, "bytes=262144-");
+                for (name, value) in headers {
+                    confirm = confirm.header(name, value);
+                }
+                let confirm_resp = check_preflight_status(confirm.send().await?).await?;
+                let confirm_ct = confirm_resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if is_rejected_content_type(&confirm_ct) {
+                    return Err(FourKHdHubError::NoPlayableMirror(
+                        "workers.dev mirror failed stability confirmation".into(),
+                    ));
+                }
+            }
             Ok((final_url.to_string(), is_seekable))
         };
 
