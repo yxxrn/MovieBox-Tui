@@ -8,6 +8,10 @@ pub enum ProviderKind {
     MovieBox,
     #[serde(rename = "fourkhdhub", alias = "four_k_hd_hub", alias = "4khdhub")]
     FourKHdHub,
+    #[serde(rename = "hdhub4u", alias = "hd_hub_4u")]
+    HdHub4u,
+    #[serde(rename = "moviesdrive", alias = "movies_drive")]
+    MoviesDrive,
     #[serde(rename = "bdix_circleftp", alias = "bdix_circle_ftp")]
     BdixCircleFtp,
     #[serde(rename = "bdix_dhakaflix", alias = "bdix_dhaka_flix")]
@@ -19,9 +23,11 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ENABLED: [Self; 5] = [
+    pub const ENABLED: [Self; 7] = [
         Self::MovieBox,
         Self::FourKHdHub,
+        Self::HdHub4u,
+        Self::MoviesDrive,
         Self::Dramachi,
         Self::BdixCircleFtp,
         Self::BdixDhakaFlix,
@@ -31,6 +37,8 @@ impl ProviderKind {
         match self {
             Self::MovieBox => "moviebox",
             Self::FourKHdHub => "fourkhdhub",
+            Self::HdHub4u => "hdhub4u",
+            Self::MoviesDrive => "moviesdrive",
             Self::BdixCircleFtp => "bdix_circleftp",
             Self::BdixDhakaFlix => "bdix_dhakaflix",
             Self::Addons => "addons",
@@ -42,6 +50,8 @@ impl ProviderKind {
         match self {
             Self::MovieBox => "MovieBox",
             Self::FourKHdHub => "4KHDHub",
+            Self::HdHub4u => "HDHub4u",
+            Self::MoviesDrive => "MoviesDrive",
             Self::BdixCircleFtp => "CircleFTP (BDIX)",
             Self::BdixDhakaFlix => "DhakaFlix (BDIX)",
             Self::Addons => "Addons",
@@ -53,6 +63,8 @@ impl ProviderKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "moviebox" => Some(Self::MovieBox),
             "4khdhub" | "fourkhdhub" => Some(Self::FourKHdHub),
+            "hdhub4u" | "hd_hub_4u" => Some(Self::HdHub4u),
+            "moviesdrive" | "movies_drive" | "mdrive" => Some(Self::MoviesDrive),
             "bdix_circleftp" | "circleftp (bdix)" => Some(Self::BdixCircleFtp),
             "bdix_dhakaflix" | "dhakaflix (bdix)" => Some(Self::BdixDhakaFlix),
             "addons" | "addon" => Some(Self::Addons),
@@ -63,6 +75,10 @@ impl ProviderKind {
 
     pub const fn is_bdix(self) -> bool {
         matches!(self, Self::BdixCircleFtp | Self::BdixDhakaFlix)
+    }
+
+    pub const fn is_hubcloud_provider(self) -> bool {
+        matches!(self, Self::FourKHdHub | Self::HdHub4u | Self::MoviesDrive)
     }
 }
 
@@ -275,6 +291,8 @@ impl Release {
             .map(|m| m.label.as_str())
             .unwrap_or_else(|| match self.provider {
                 ProviderKind::FourKHdHub => "4KHDHub",
+                ProviderKind::HdHub4u => "HDHub4u",
+                ProviderKind::MoviesDrive => "MoviesDrive",
                 ProviderKind::BdixCircleFtp => "CircleFTP",
                 ProviderKind::BdixDhakaFlix => "DhakaFlix",
                 ProviderKind::Addons => "Addon",

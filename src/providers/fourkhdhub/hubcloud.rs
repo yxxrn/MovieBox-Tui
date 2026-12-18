@@ -127,6 +127,35 @@ pub async fn resolve_hubdrive_with_dedup(
     resolve_with_dedup(client, &hubcloud_url, intent, visited_hubcloud).await
 }
 
+pub async fn resolve_hblinks_with_dedup(
+    client: &reqwest::Client,
+    page_url: &str,
+    intent: ResolutionIntent,
+    visited_hubcloud: &std::sync::Mutex<std::collections::HashSet<String>>,
+) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
+    validate_public_https_page(page_url)?;
+    let html = capped_page_text(client.get(page_url).send().await?.error_for_status()?).await?;
+    if let Some(hc) = extract_hubcloud_drive_url(&html) {
+        return resolve_with_dedup(client, &hc, intent, visited_hubcloud).await;
+    }
+    let hubdrive = {
+        let document = Html::parse_document(&html);
+        document.select(&SEL_LINKS).find_map(|node| {
+            let raw = node.value().attr("href")?;
+            let url = Url::parse(raw).ok()?;
+            let host = url.host_str()?;
+            (host_matches_brand(host, "hubdrive") && url.path().starts_with("/file/"))
+                .then(|| url.to_string())
+        })
+    };
+    if let Some(hd) = hubdrive {
+        return resolve_hubdrive_with_dedup(client, &hd, intent, visited_hubcloud).await;
+    }
+    Err(FourKHdHubError::NoPlayableMirror(
+        "HBLinks page has no HubCloud or HubDrive mirror".into(),
+    ))
+}
+
 pub async fn resolve_greenmotors_with_dedup(
     client: &reqwest::Client,
     drive_url: &str,
@@ -141,6 +170,8 @@ pub async fn resolve_greenmotors_with_dedup(
         resolve_with_dedup(client, &target_url, intent, visited_hubcloud).await
     } else if target_url.contains("hubdrive.") {
         resolve_hubdrive_with_dedup(client, &target_url, intent, visited_hubcloud).await
+    } else if target_url.contains("hblinks.") {
+        resolve_hblinks_with_dedup(client, &target_url, intent, visited_hubcloud).await
     } else {
         validate_playback_url(&target_url).map(|url| vec![(url, "Direct".to_string(), Vec::new())])
     }
@@ -198,7 +229,8 @@ fn validate_greenmotors_url(raw: &str) -> Result<(), FourKHdHubError> {
     let host = url.host_str().unwrap_or_default();
     if url.scheme() != "https"
         || (!host_matches_brand(host, "greenmotors")
-            && !host_matches_brand(host, "greenmountmotors"))
+            && !host_matches_brand(host, "greenmountmotors")
+            && !host_matches_brand(host, "gadgetsweb"))
     {
         return Err(FourKHdHubError::InvalidUrl(raw.into()));
     }

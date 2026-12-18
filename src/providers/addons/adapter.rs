@@ -410,16 +410,141 @@ fn is_non_playable_addon_stream(url: &str, combined_text: &str) -> bool {
         || is_expired_aws_presigned_url(url)
 }
 
+const MAX_MAGNET_TRACKERS: usize = 30;
+
+pub fn parse_torrent_seeders(text: &str) -> Option<u32> {
+    if let Some(pos) = text.find('👤') {
+        let after = text[pos + '👤'.len_utf8()..].trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            return Some(n);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in ["seeders:", "seeds:"] {
+        if let Some(pos) = lower.find(marker) {
+            let after = lower[pos + marker.len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_valid_info_hash(hash: &str) -> bool {
+    let hash = hash.trim();
+    hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn build_magnet_uri(info_hash: &str, display_name: Option<&str>, sources: &[String]) -> String {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+    let mut uri = format!(
+        "magnet:?xt=urn:btih:{}",
+        info_hash.trim().to_ascii_lowercase()
+    );
+    if let Some(name) = display_name.map(str::trim).filter(|n| !n.is_empty()) {
+        uri.push_str("&dn=");
+        uri.push_str(&utf8_percent_encode(name, NON_ALPHANUMERIC).to_string());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let addon_trackers = sources.iter().map(|s| {
+        let s = s.trim();
+        s.strip_prefix("tracker:").unwrap_or(s)
+    });
+    let defaults = super::torrent::DEFAULT_TRACKERS.iter().copied();
+    for tracker in addon_trackers.chain(defaults) {
+        if !tracker.contains("://") || seen.contains(&tracker) {
+            continue;
+        }
+        seen.push(tracker);
+        uri.push_str("&tr=");
+        uri.push_str(&utf8_percent_encode(tracker, NON_ALPHANUMERIC).to_string());
+        if seen.len() >= MAX_MAGNET_TRACKERS {
+            break;
+        }
+    }
+    uri
+}
+
+/// Builds the HTTP URL the built-in torrent engine serves a torrent on.
+/// Stremio `fileIdx` is zero-based; the engine's `index` is one-based.
+pub fn torrent_gateway_url(gateway: &str, magnet: &str, file_idx: Option<usize>) -> Option<String> {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+    let base = gateway.trim().trim_end_matches('/');
+    if !crate::net::is_http_url(base) {
+        return None;
+    }
+    let mut url = format!(
+        "{base}/stream?link={}",
+        utf8_percent_encode(magnet, NON_ALPHANUMERIC)
+    );
+    if let Some(idx) = file_idx {
+        url.push_str(&format!("&index={}", idx + 1));
+    }
+    url.push_str("&play");
+    Some(url)
+}
+
 pub fn stream_item_to_release(
     addon_name: &str,
     stream: &StreamItem,
     season: usize,
     episode: usize,
 ) -> Option<Release> {
-    let url = stream.url.as_ref()?.trim();
-    if !crate::net::is_http_url(url) || !crate::proxy::is_safe_proxy_url(url) {
+    let http_url = stream
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| crate::net::is_http_url(u) && crate::proxy::is_safe_proxy_url(u));
+    let mut is_torrent = false;
+    let torrent_url;
+    let url: &str = if let Some(u) = http_url {
+        u
+    } else if let Some(raw_magnet) = stream.url.as_deref().map(str::trim).filter(|u| {
+        u.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+    }) && let Some(magnet) = super::torrent::normalize_magnet(
+        raw_magnet,
+        stream
+            .behavior_hints
+            .as_ref()
+            .and_then(|h| h.filename.as_deref()),
+        stream.title.as_deref().and_then(|t| t.lines().next()),
+        &stream.sources,
+    ) {
+        torrent_url = torrent_gateway_url(
+            &crate::config::torrent_engine_base(),
+            &magnet,
+            stream.file_idx,
+        )?;
+        is_torrent = true;
+        &torrent_url
+    } else if stream.url.is_none()
+        && let Some(hash) = stream
+            .info_hash
+            .as_deref()
+            .filter(|h| is_valid_info_hash(h))
+    {
+        let name = stream
+            .behavior_hints
+            .as_ref()
+            .and_then(|h| h.filename.as_deref())
+            .or(stream.title.as_deref().and_then(|t| t.lines().next()));
+        let magnet = build_magnet_uri(hash, name, &stream.sources);
+        torrent_url = torrent_gateway_url(
+            &crate::config::torrent_engine_base(),
+            &magnet,
+            stream.file_idx,
+        )?;
+        is_torrent = true;
+        &torrent_url
+    } else {
         return None;
-    }
+    };
 
     let stream_name_str = stream.name.as_deref().unwrap_or_default();
     let title_str = stream.title.as_deref().unwrap_or_default();
@@ -427,6 +552,14 @@ pub fn stream_item_to_release(
 
     let combined_text = format!("{stream_name_str} {title_str} {desc_str}");
     if is_non_playable_addon_stream(url, &combined_text) {
+        return None;
+    }
+    let torrent_seeders = if is_torrent {
+        parse_torrent_seeders(&combined_text)
+    } else {
+        None
+    };
+    if is_torrent && torrent_seeders == Some(0) {
         return None;
     }
 
@@ -458,8 +591,14 @@ pub fn stream_item_to_release(
         .unwrap_or_else(|| format!("{addon_name} Stream"));
 
     let filename = crate::providers::models::clean_stream_text(&raw_filename);
-    let raw_source_label =
-        detect_stream_host(addon_name, stream_name_str, title_str, desc_str, url);
+    let raw_source_label = if is_torrent {
+        match torrent_seeders {
+            Some(seeds) => format!("{addon_name} · Torrent · {seeds}S"),
+            None => format!("{addon_name} · Torrent"),
+        }
+    } else {
+        detect_stream_host(addon_name, stream_name_str, title_str, desc_str, url)
+    };
     let source_label = crate::providers::models::clean_stream_text(&raw_source_label);
     let language = language.map(|l| crate::providers::models::clean_stream_text(&l));
 
@@ -530,6 +669,63 @@ pub fn stream_item_to_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_torrent_stream_maps_to_local_engine_and_file_index() {
+        let stream = StreamItem {
+            name: Some("Torrentio\n1080p".to_string()),
+            title: Some("Movie.2024.1080p.WEB-DL.x265\n💾 2.1 GB".to_string()),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            file_idx: Some(2),
+            sources: vec![
+                "tracker:udp://tracker.example:1337/announce".to_string(),
+                "dht:0123456789abcdef0123456789abcdef01234567".to_string(),
+            ],
+            ..Default::default()
+        };
+        let rel = stream_item_to_release("Torrentio", &stream, 0, 0).expect("torrent release");
+        let url = &rel.mirrors[0].resolver_url;
+        let prefix = format!(
+            "{}/stream?link=magnet",
+            crate::config::torrent_engine_base()
+        );
+        assert!(url.starts_with(&prefix));
+        assert!(url.contains("%3A0123456789abcdef0123456789abcdef01234567"));
+        assert!(url.contains("tracker"));
+        assert!(!url.contains("dht%3A"));
+        assert!(url.ends_with("&index=3&play"));
+        assert_eq!(rel.mirrors[0].label, "Torrentio · Torrent");
+        assert_eq!(rel.quality.as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn test_torrent_rejects_bad_hash() {
+        let stream = StreamItem {
+            info_hash: Some("not-a-hash".to_string()),
+            ..Default::default()
+        };
+        assert!(stream_item_to_release("T", &stream, 0, 0).is_none());
+    }
+
+    #[test]
+    fn test_torrent_drops_zero_seeders_and_labels_seeder_count() {
+        let dead = StreamItem {
+            name: Some("Torrentio\n1080p".to_string()),
+            title: Some("Movie.2024.1080p\n👤 0 💾 2.5 GB ⚙️ 1337x".to_string()),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            ..Default::default()
+        };
+        assert!(stream_item_to_release("Torrentio", &dead, 0, 0).is_none());
+
+        let alive = StreamItem {
+            name: Some("Torrentio\n1080p".to_string()),
+            title: Some("Movie.2024.1080p\n👤 208 💾 2.87 GB ⚙️ MagnetDL".to_string()),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            ..Default::default()
+        };
+        let rel = stream_item_to_release("Torrentio", &alive, 0, 0).expect("seeded release");
+        assert_eq!(rel.mirrors[0].label, "Torrentio · Torrent · 208S");
+    }
 
     #[test]
     fn test_meta_to_catalog_item() {
@@ -725,6 +921,7 @@ mod tests {
             description: None,
             url: Some("https://hubcloud.mov/drive/gf6vnfzrnhrmfrr".to_string()),
             behavior_hints: None,
+            ..Default::default()
         };
         assert!(stream_item_to_release("HdHub", &html_drive, 0, 0).is_none());
 
@@ -734,6 +931,7 @@ mod tests {
             description: None,
             url: Some("https://pengu.uk/signin.mp4".to_string()),
             behavior_hints: None,
+            ..Default::default()
         };
         assert!(stream_item_to_release("PenguPlay", &signin_stub, 0, 0).is_none());
 
@@ -743,6 +941,7 @@ mod tests {
             description: None,
             url: Some("https://556138dca7.r2.cloudflarestorage.com/hub3/Avengers.mkv".to_string()),
             behavior_hints: None,
+            ..Default::default()
         };
         assert!(stream_item_to_release("HdHub", &r2_mkv, 0, 0).is_some());
 
@@ -752,6 +951,7 @@ mod tests {
             description: None,
             url: Some("https://addon.notorrent2.workers.dev/redirect?p=5991930.abc".to_string()),
             behavior_hints: None,
+            ..Default::default()
         };
         assert!(stream_item_to_release("NoTorrent", &hls, 0, 0).is_some());
 
@@ -764,6 +964,7 @@ mod tests {
             description: None,
             url: Some(expired_r2.to_string()),
             behavior_hints: None,
+            ..Default::default()
         };
         assert!(stream_item_to_release("HdHub", &expired_stream, 0, 0).is_none());
     }

@@ -2,8 +2,10 @@ pub mod addons;
 pub mod bdix;
 pub mod dramachi;
 pub mod fourkhdhub;
+pub mod hdhub4u;
 pub mod models;
 pub mod moviebox;
+pub mod moviesdrive;
 pub mod tv;
 
 pub use tv as m3u;

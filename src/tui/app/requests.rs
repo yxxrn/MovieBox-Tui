@@ -716,7 +716,7 @@ impl App {
                 }
                 let prov = self.provider_for_subject(&id);
 
-                if prov == ProviderKind::FourKHdHub
+                if prov.is_hubcloud_provider()
                     || prov == ProviderKind::BdixCircleFtp
                     || prov == ProviderKind::BdixDhakaFlix
                 {
@@ -1430,7 +1430,7 @@ impl App {
                         if !blocked_addons.is_empty() {
                             sender
                                 .send(Action::SetStatus(format!(
-                                    "Warning: Blocked {} torrent streams. HTTP only.",
+                                    "Warning: {} returned no playable streams.",
                                     blocked_addons.join(", ")
                                 )))
                                 .ok();
@@ -1471,7 +1471,7 @@ impl App {
                     return None;
                 }
 
-                if context.provider == ProviderKind::FourKHdHub
+                if context.provider.is_hubcloud_provider()
                     || context.provider == ProviderKind::Dramachi
                     || context.provider.is_bdix()
                 {

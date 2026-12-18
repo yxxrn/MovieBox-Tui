@@ -155,24 +155,44 @@ pub async fn aggregate_streams(
     deduplicated.sort_by(|a, b| {
         let q_a = quality_score(a.quality.as_deref());
         let q_b = quality_score(b.quality.as_deref());
-        match q_b.cmp(&q_a) {
-            std::cmp::Ordering::Equal => {
-                let size_a = a.size_bytes.unwrap_or(0);
-                let size_b = b.size_bytes.unwrap_or(0);
-                match size_b.cmp(&size_a) {
-                    std::cmp::Ordering::Equal => {
-                        let label_a = a.mirrors.first().map(|m| m.label.as_str()).unwrap_or("");
-                        let label_b = b.mirrors.first().map(|m| m.label.as_str()).unwrap_or("");
-                        label_a.cmp(label_b)
-                    }
-                    other => other,
-                }
-            }
-            other => other,
-        }
+        q_b.cmp(&q_a)
+            .then_with(|| {
+                let tor_a = is_torrent_release(a);
+                let tor_b = is_torrent_release(b);
+                tor_a.cmp(&tor_b)
+            })
+            .then_with(|| {
+                let seeds_a = release_label_seeders(a);
+                let seeds_b = release_label_seeders(b);
+                seeds_b.cmp(&seeds_a)
+            })
+            .then_with(|| b.size_bytes.unwrap_or(0).cmp(&a.size_bytes.unwrap_or(0)))
+            .then_with(|| {
+                let label_a = a.mirrors.first().map(|m| m.label.as_str()).unwrap_or("");
+                let label_b = b.mirrors.first().map(|m| m.label.as_str()).unwrap_or("");
+                label_a.cmp(label_b)
+            })
     });
 
     Ok((deduplicated, blocked_addons))
+}
+
+fn is_torrent_release(rel: &Release) -> bool {
+    rel.mirrors
+        .first()
+        .is_some_and(|m| super::torrent::is_gateway_stream_url(&m.resolver_url))
+}
+
+fn release_label_seeders(rel: &Release) -> u32 {
+    let Some(label) = rel.mirrors.first().map(|m| m.label.as_str()) else {
+        return 0;
+    };
+    let Some(last) = label.rsplit('·').next().map(str::trim) else {
+        return 0;
+    };
+    last.strip_suffix('S')
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .unwrap_or(0)
 }
 
 fn quality_score(quality: Option<&str>) -> u32 {
@@ -188,7 +208,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn test_aggregate_streams_merges_deduplicates_sorts_and_reports_blocked_torrents() {
+    async fn test_aggregate_streams_merges_deduplicates_sorts_and_reports_unplayable_addons() {
         let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr1 = listener1.local_addr().unwrap();
         tokio::spawn(async move {
@@ -215,7 +235,7 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf).await;
                 let body = r#"{"streams":[
-                    {"name":"TorrentOnly","title":"P2P Swarm","infoHash":"0123456789abcdef0123456789abcdef01234567"}
+                    {"name":"TorrentOnly","title":"P2P Swarm","infoHash":"not-a-hash"}
                 ]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",

@@ -91,6 +91,76 @@ impl App {
 
         let max_height = Some(release.resolution_u64()).filter(|&h| h > 0);
         if release.provider == ProviderKind::Addons
+            && crate::providers::addons::torrent::is_gateway_stream_url(&first_mirror.resolver_url)
+        {
+            let sender = self.action_sender.clone();
+            let (season, episode) = (release.season, release.episode);
+            let mut source = crate::providers::models::PlaybackSource {
+                provider: release.provider,
+                url: first_mirror.resolver_url,
+                headers: first_mirror.headers,
+                subtitle: None,
+                source_label: first_mirror.label,
+                max_height,
+            };
+            self.request_tasks.spawn_playback_resolve(async move {
+                let prepared = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    crate::providers::addons::torrent::prepare_playback_url(
+                        &source.url,
+                        season,
+                        episode,
+                    ),
+                )
+                .await;
+                match prepared {
+                    Ok(Ok(url)) => {
+                        if is_download {
+                            sender
+                                .send(Action::StartDownload(
+                                    subtitle_url,
+                                    Some(url),
+                                    source.headers,
+                                    max_height,
+                                    Box::new((token_gen, token_subj)),
+                                ))
+                                .ok();
+                        } else {
+                            source.url = url;
+                            sender
+                                .send(Action::DispatchPlayback(
+                                    Box::new(source),
+                                    Box::new((token_gen, token_subj)),
+                                ))
+                                .ok();
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        log::error!("torrent prepare failed: {error}");
+                        sender.send(Action::PlayerExited).ok();
+                        let action = if is_download {
+                            Action::DownloadFailed(format!("Torrent: {error}"))
+                        } else {
+                            Action::SetStatus(format!("Error: Torrent: {error}"))
+                        };
+                        sender.send(action).ok();
+                    }
+                    Err(_) => {
+                        log::error!("torrent prepare timed out");
+                        sender.send(Action::PlayerExited).ok();
+                        let action = if is_download {
+                            Action::DownloadFailed("Torrent: Timed out.".to_string())
+                        } else {
+                            Action::SetStatus("Error: Torrent: Timed out.".to_string())
+                        };
+                        sender.send(action).ok();
+                    }
+                }
+            });
+            return;
+        }
+
+        if release.provider == ProviderKind::Addons
             || release.provider == ProviderKind::Dramachi
             || release.provider == ProviderKind::BdixCircleFtp
             || release.provider == ProviderKind::BdixDhakaFlix
@@ -119,12 +189,14 @@ impl App {
             return;
         }
 
-        if !self.service.has_provider(ProviderKind::FourKHdHub) {
+        let release_provider = release.provider;
+        if !self.service.has_provider(release_provider) {
             self.state.is_resolving_playback = false;
             self.action_sender
-                .send(Action::SetStatus(
-                    "Error: 4KHDHub provider is unavailable".to_string(),
-                ))
+                .send(Action::SetStatus(format!(
+                    "Error: {} provider is unavailable",
+                    release_provider.label()
+                )))
                 .ok();
             return;
         }
@@ -134,7 +206,7 @@ impl App {
         self.request_tasks.spawn_playback_resolve(async move {
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(18),
-                service.resolve_fourk_release(&release, intent),
+                service.resolve_hubcloud_release(&release, intent),
             )
             .await;
             match result {
@@ -159,9 +231,9 @@ impl App {
                     }
                 }
                 Ok(Err(error)) => {
-                    log::error!("4KHDHub resolve failed: {error}");
+                    log::error!("{} resolve failed: {error}", release_provider.label());
                     sender.send(Action::PlayerExited).ok();
-                    let msg = error.user_message(ProviderKind::FourKHdHub);
+                    let msg = error.user_message(release_provider);
                     let action = if is_download {
                         Action::DownloadFailed(msg)
                     } else {
@@ -170,12 +242,13 @@ impl App {
                     sender.send(action).ok();
                 }
                 Err(_) => {
-                    log::error!("4KHDHub resolve timed out");
+                    log::error!("{} resolve timed out", release_provider.label());
                     sender.send(Action::PlayerExited).ok();
+                    let msg = format!("{}: Timed out.", release_provider.label());
                     let action = if is_download {
-                        Action::DownloadFailed("4KHDHub: Timed out.".to_string())
+                        Action::DownloadFailed(msg)
                     } else {
-                        Action::SetStatus("Error: 4KHDHub: Timed out.".to_string())
+                        Action::SetStatus(format!("Error: {msg}"))
                     };
                     sender.send(action).ok();
                 }
@@ -1080,7 +1153,7 @@ impl App {
                 }
                 self.state.last_playback_launch = std::time::Instant::now();
                 self.state.is_resolving_playback = true;
-                if self.current_subject_provider() == ProviderKind::FourKHdHub
+                if self.current_subject_provider().is_hubcloud_provider()
                     || self.current_subject_provider() == ProviderKind::Addons
                     || self.current_subject_provider() == ProviderKind::Dramachi
                     || self.current_subject_provider().is_bdix()

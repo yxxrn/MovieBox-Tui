@@ -96,6 +96,20 @@ impl FourKHdHubClient {
                 "release belongs to another provider".into(),
             ));
         }
+        self.resolve_hubcloud_release(release, intent).await
+    }
+
+    pub async fn resolve_hubcloud_release(
+        &self,
+        release: &Release,
+        intent: ResolutionIntent,
+    ) -> Result<PlaybackSource, FourKHdHubError> {
+        if !release.provider.is_hubcloud_provider() {
+            return Err(FourKHdHubError::Parse(
+                "release belongs to another provider".into(),
+            ));
+        }
+        let provider = release.provider;
         let referer = self.base_url.as_str().trim_end_matches('/').to_string();
         use futures::StreamExt;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -212,7 +226,7 @@ impl FourKHdHubClient {
                                     crate::logging::sanitize_url(&playable_url)
                                 );
                                 return Ok(PlaybackSource {
-                                    provider: ProviderKind::FourKHdHub,
+                                    provider,
                                     url: playable_url,
                                     headers,
                                     subtitle: None,
@@ -263,7 +277,7 @@ impl FourKHdHubClient {
                 crate::logging::sanitize_url(&playable_url)
             );
             return Ok(PlaybackSource {
-                provider: ProviderKind::FourKHdHub,
+                provider,
                 url: playable_url,
                 headers,
                 subtitle: None,
@@ -633,9 +647,14 @@ async fn hubcloud_fetch(
         } else if mirror_url.contains("hubdrive.") {
             hubcloud::resolve_hubdrive_with_dedup(client, mirror_url, intent, visited_hubcloud)
                 .await
-        } else if mirror_url.contains("greenmotors.") || mirror_url.contains("greenmountmotors.") {
+        } else if mirror_url.contains("greenmotors.")
+            || mirror_url.contains("greenmountmotors.")
+            || mirror_url.contains("gadgetsweb.")
+        {
             hubcloud::resolve_greenmotors_with_dedup(client, mirror_url, intent, visited_hubcloud)
                 .await
+        } else if mirror_url.contains("hblinks.") {
+            hubcloud::resolve_hblinks_with_dedup(client, mirror_url, intent, visited_hubcloud).await
         } else {
             hubcloud::validate_playback_url(mirror_url)
                 .map(|url| vec![(url, mirror_label.to_string(), mirror_headers.to_vec())])

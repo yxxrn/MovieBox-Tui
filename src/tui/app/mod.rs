@@ -127,6 +127,8 @@ impl App {
         state.last_update_check = config.last_update_check;
         state.moviebox_enabled = config.moviebox_enabled;
         state.fourkhdhub_enabled = config.fourkhdhub_enabled;
+        state.hdhub4u_enabled = config.hdhub4u_enabled;
+        state.moviesdrive_enabled = config.moviesdrive_enabled;
         state.dramachi_enabled = config.dramachi_enabled;
         state.bdix_circleftp_enabled = config.bdix_circleftp_enabled;
         state.bdix_dhakaflix_enabled = config.bdix_dhakaflix_enabled;
@@ -276,6 +278,8 @@ impl App {
             active_theme: self.state.active_theme_kind.clone(),
             moviebox_enabled: self.state.moviebox_enabled,
             fourkhdhub_enabled: self.state.fourkhdhub_enabled,
+            hdhub4u_enabled: self.state.hdhub4u_enabled,
+            moviesdrive_enabled: self.state.moviesdrive_enabled,
             dramachi_enabled: self.state.dramachi_enabled,
             bdix_circleftp_enabled: self.state.bdix_circleftp_enabled,
             bdix_dhakaflix_enabled: self.state.bdix_dhakaflix_enabled,

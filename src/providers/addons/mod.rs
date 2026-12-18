@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod aggregator;
 pub mod client;
 pub mod models;
+pub mod torrent;
 
 pub use adapter::{meta_detail_to_media_details, meta_to_catalog_item, stream_item_to_release};
 pub use aggregator::aggregate_streams;

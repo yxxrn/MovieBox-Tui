@@ -116,6 +116,103 @@ fn filter_public_addrs(name: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
+static CF_IP_HEALTH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, bool>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const CLOUDFLARE_ANYCAST_FALLBACKS: [std::net::Ipv4Addr; 2] = [
+    std::net::Ipv4Addr::new(104, 21, 32, 1),
+    std::net::Ipv4Addr::new(104, 21, 16, 1),
+];
+
+pub(crate) fn is_cloudflare_proxy_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    (a == 104 && (16..=31).contains(&b)) || (a == 172 && (64..=71).contains(&b))
+}
+
+fn prepend_cloudflare_fallbacks(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(addrs.len() + CLOUDFLARE_ANYCAST_FALLBACKS.len());
+    for fb in CLOUDFLARE_ANYCAST_FALLBACKS {
+        let sa = SocketAddr::new(std::net::IpAddr::V4(fb), 0);
+        if !out.contains(&sa) {
+            out.push(sa);
+        }
+    }
+    for addr in addrs {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+async fn prefer_reachable_cloudflare_addrs(host: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if crate::config::is_test_environment() || addrs.is_empty() {
+        return addrs;
+    }
+    let Some(first_v4) = addrs.iter().find_map(|a| match a.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    }) else {
+        return addrs;
+    };
+    if !is_cloudflare_proxy_ipv4(first_v4) || CLOUDFLARE_ANYCAST_FALLBACKS.contains(&first_v4) {
+        return addrs;
+    }
+    let key = std::net::IpAddr::V4(first_v4);
+    if let Ok(guard) = CF_IP_HEALTH.lock()
+        && let Some(&healthy) = guard.get(&key)
+    {
+        return if healthy {
+            addrs
+        } else {
+            prepend_cloudflare_fallbacks(addrs)
+        };
+    }
+
+    // Race primary Cloudflare IP against a 250ms-delayed Cloudflare Anycast
+    // edge IP so unblocked networks always use their DNS-selected IP with zero
+    // penalty while ISP-blocked Cloudflare IPs fail over cleanly in ~300ms.
+    let primary_probe = tokio::time::timeout(
+        std::time::Duration::from_millis(1400),
+        tokio::net::TcpStream::connect((first_v4, 443)),
+    );
+    let fallback_probe = async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1200),
+            tokio::net::TcpStream::connect((CLOUDFLARE_ANYCAST_FALLBACKS[0], 443)),
+        )
+        .await
+    };
+    let primary_ok = tokio::select! {
+        res = primary_probe => res.is_ok_and(|r| r.is_ok()),
+        fb = fallback_probe => {
+            if fb.is_ok_and(|r| r.is_ok()) {
+                false
+            } else {
+                // Fallback also failed (likely offline); don't poison cache.
+                return addrs;
+            }
+        }
+    };
+    if let Ok(mut guard) = CF_IP_HEALTH.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, primary_ok);
+    }
+    if primary_ok {
+        addrs
+    } else {
+        log::info!(
+            "Cloudflare IP {first_v4} unreachable for {host}; failing over to Anycast edge {}",
+            CLOUDFLARE_ANYCAST_FALLBACKS[0]
+        );
+        prepend_cloudflare_fallbacks(addrs)
+    }
+}
+
 impl Resolve for FallbackResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let primary = Arc::clone(&GLOBAL_RESOLVER);
@@ -133,7 +230,8 @@ impl Resolve for FallbackResolver {
                 Ok(lookup) => {
                     let filtered = lookup_to_addrs(lookup);
                     if !filtered.is_empty() {
-                        let addrs: Addrs = Box::new(filtered.into_iter());
+                        let tuned = prefer_reachable_cloudflare_addrs(&host, filtered).await;
+                        let addrs: Addrs = Box::new(tuned.into_iter());
                         return Ok(addrs);
                     }
                     log::warn!(
@@ -163,7 +261,8 @@ impl Resolve for FallbackResolver {
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            let addrs: Addrs = Box::new(filtered.into_iter());
+            let tuned = prefer_reachable_cloudflare_addrs(&host, filtered).await;
+            let addrs: Addrs = Box::new(tuned.into_iter());
             Ok(addrs)
         })
     }
@@ -314,6 +413,40 @@ pub fn open_external_url(url: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloudflare_proxy_ipv4_detection_and_fallback_ordering() {
+        assert!(is_cloudflare_proxy_ipv4(std::net::Ipv4Addr::new(
+            104, 21, 33, 54
+        )));
+        assert!(is_cloudflare_proxy_ipv4(std::net::Ipv4Addr::new(
+            172, 67, 189, 12
+        )));
+        assert!(!is_cloudflare_proxy_ipv4(std::net::Ipv4Addr::new(
+            8, 8, 8, 8
+        )));
+        assert!(!is_cloudflare_proxy_ipv4(std::net::Ipv4Addr::new(
+            192, 168, 1, 1
+        )));
+
+        let orig = vec![SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 67, 189, 12)),
+            0,
+        )];
+        let reordered = prepend_cloudflare_fallbacks(orig);
+        assert_eq!(
+            reordered[0].ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(104, 21, 32, 1))
+        );
+        assert_eq!(
+            reordered[1].ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(104, 21, 16, 1))
+        );
+        assert_eq!(
+            reordered[2].ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 67, 189, 12))
+        );
+    }
 
     #[test]
     fn fallback_config_contains_public_resolvers() {

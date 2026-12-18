@@ -609,6 +609,7 @@ async fn main() -> std::io::Result<()> {
     if let Err(err) = run_result {
         log::error!("application error: {err}");
     }
+    moviebox_tui::torrent_engine::cleanup();
     moviebox_tui::logging::flush();
     Ok(())
 }

@@ -452,8 +452,10 @@ pub struct MetaDetail {
     pub videos: Vec<MetaVideo>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamBehaviorHints {
+    #[serde(rename = "notWebReady", default)]
+    pub not_web_ready: bool,
     #[serde(default)]
     pub headers: Option<HashMap<String, String>>,
     #[serde(rename = "proxyHeaders", default)]
@@ -464,9 +466,11 @@ pub struct StreamBehaviorHints {
         deserialize_with = "de_opt_u64_or_string"
     )]
     pub video_size: Option<u64>,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamItem {
     pub name: Option<String>,
     pub title: Option<String>,
@@ -474,6 +478,19 @@ pub struct StreamItem {
     pub url: Option<String>,
     #[serde(rename = "behaviorHints")]
     pub behavior_hints: Option<StreamBehaviorHints>,
+    /// Torrent info-hash (40 hex chars) for P2P streams.
+    #[serde(rename = "infoHash", default)]
+    pub info_hash: Option<String>,
+    /// Zero-based index of the video file inside the torrent.
+    #[serde(
+        rename = "fileIdx",
+        default,
+        deserialize_with = "de_opt_usize_or_string"
+    )]
+    pub file_idx: Option<usize>,
+    /// Tracker (`tracker:udp://...`) and DHT (`dht:<hash>`) hints for the swarm.
+    #[serde(default, deserialize_with = "de_string_or_vec")]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -575,6 +592,34 @@ impl InstalledAddon {
                 name: "Hyper".to_string(),
                 version: Some("1.0.0".to_string()),
                 description: Some("Direct HTTP H.265 MP4 movie and series streams".to_string()),
+                enabled: true,
+                provides_catalog: false,
+                provides_meta: false,
+                provides_stream: true,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: Vec::new(),
+                stream_types: vec!["movie".to_string(), "series".to_string()],
+                stream_id_prefixes: vec!["tt".to_string()],
+            },
+            Self {
+                manifest_url: "https://torrentio.strem.fun/manifest.json".to_string(),
+                name: "Torrentio".to_string(),
+                version: Some("0.0.15".to_string()),
+                description: Some("P2P torrent streams via built-in torrent engine".to_string()),
+                enabled: true,
+                provides_catalog: false,
+                provides_meta: false,
+                provides_stream: true,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: Vec::new(),
+                stream_types: vec!["movie".to_string(), "series".to_string()],
+                stream_id_prefixes: vec!["tt".to_string()],
+            },
+            Self {
+                manifest_url: "https://peerflix.mov/manifest.json".to_string(),
+                name: "Peerflix".to_string(),
+                version: Some("1.0.0".to_string()),
+                description: Some("P2P torrent streams with multi-language support".to_string()),
                 enabled: true,
                 provides_catalog: false,
                 provides_meta: false,

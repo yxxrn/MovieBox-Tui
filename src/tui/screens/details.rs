@@ -1498,6 +1498,10 @@ fn draw_details_lower(
                             "MovieBox CDN".to_string()
                         }
                         crate::providers::models::ProviderKind::FourKHdHub => "4KHDHub".to_string(),
+                        crate::providers::models::ProviderKind::HdHub4u => "HDHub4u".to_string(),
+                        crate::providers::models::ProviderKind::MoviesDrive => {
+                            "MoviesDrive".to_string()
+                        }
                         crate::providers::models::ProviderKind::BdixCircleFtp => {
                             "CircleFTP".to_string()
                         }

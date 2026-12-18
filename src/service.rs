@@ -7,8 +7,10 @@ use crate::providers::DynProvider;
 use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
+use crate::providers::hdhub4u::HdHub4uClient;
 use crate::providers::models::{CatalogItem, MediaDetails, ProviderError, ProviderKind};
 use crate::providers::moviebox::client::MovieBoxClient;
+use crate::providers::moviesdrive::MoviesDriveClient;
 
 #[derive(Clone)]
 pub struct MovieBoxService {
@@ -42,6 +44,8 @@ impl MovieBoxService {
         let circleftp_client = CircleFtpClient::new();
         let dhakaflix_client = DhakaFlixClient::new();
         let addon_client = crate::providers::addons::AddonClient::new();
+        let hdhub4u_client = HdHub4uClient::new();
+        let moviesdrive_client = MoviesDriveClient::new();
         let dramachi_client = crate::providers::dramachi::DramachiClient::new();
 
         let mut providers: HashMap<ProviderKind, Arc<dyn DynProvider>> = HashMap::new();
@@ -49,10 +53,13 @@ impl MovieBoxService {
         let mb_arc = Arc::new(moviebox_client.clone());
         providers.insert(ProviderKind::MovieBox, mb_arc);
 
-        if let Some(ref fourk) = fourk_client {
+        if let Some(fourk) = &fourk_client {
             let fourk_arc = Arc::new(fourk.clone());
             providers.insert(ProviderKind::FourKHdHub, fourk_arc);
         }
+
+        providers.insert(ProviderKind::HdHub4u, Arc::new(hdhub4u_client));
+        providers.insert(ProviderKind::MoviesDrive, Arc::new(moviesdrive_client));
 
         let cf_arc = Arc::new(circleftp_client);
         providers.insert(ProviderKind::BdixCircleFtp, cf_arc);
@@ -136,11 +143,22 @@ impl MovieBoxService {
         release: &crate::providers::models::Release,
         intent: crate::providers::ResolutionIntent,
     ) -> Result<crate::providers::models::PlaybackSource, ProviderError> {
+        self.resolve_hubcloud_release(release, intent).await
+    }
+
+    pub async fn resolve_hubcloud_release(
+        &self,
+        release: &crate::providers::models::Release,
+        intent: crate::providers::ResolutionIntent,
+    ) -> Result<crate::providers::models::PlaybackSource, ProviderError> {
         let fourk = self.fourk_client.as_ref().ok_or_else(|| {
-            ProviderError::Unavailable("4KHDHub provider is unavailable".to_string())
+            ProviderError::Unavailable(format!(
+                "{} resolver is unavailable",
+                release.provider.label()
+            ))
         })?;
         fourk
-            .resolve_release(release, intent)
+            .resolve_hubcloud_release(release, intent)
             .await
             .map_err(Into::into)
     }

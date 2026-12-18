@@ -15,6 +15,8 @@ pub struct Config {
     pub active_theme: String,
     pub moviebox_enabled: bool,
     pub fourkhdhub_enabled: bool,
+    pub hdhub4u_enabled: bool,
+    pub moviesdrive_enabled: bool,
     pub dramachi_enabled: bool,
     pub bdix_circleftp_enabled: bool,
     pub bdix_dhakaflix_enabled: bool,
@@ -39,6 +41,8 @@ impl Default for Config {
             active_theme: String::new(),
             moviebox_enabled: true,
             fourkhdhub_enabled: true,
+            hdhub4u_enabled: true,
+            moviesdrive_enabled: true,
             dramachi_enabled: true,
             bdix_circleftp_enabled: false,
             bdix_dhakaflix_enabled: false,
@@ -292,6 +296,22 @@ pub fn load() -> Config {
         rotate_corrupt_file(&path, "config");
     }
     Config::default()
+}
+
+pub const DEFAULT_BUILTIN_TORRENT_PORT: u16 = 11490;
+
+/// Port of the built-in torrent engine (`MOVIEBOX_BUILTIN_TORRENT_PORT` overrides).
+pub fn builtin_torrent_port() -> u16 {
+    std::env::var("MOVIEBOX_BUILTIN_TORRENT_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(DEFAULT_BUILTIN_TORRENT_PORT)
+}
+
+/// Base URL of the built-in torrent engine (loopback only).
+pub fn torrent_engine_base() -> String {
+    format!("http://127.0.0.1:{}", builtin_torrent_port())
 }
 
 pub fn save(config: &Config) {

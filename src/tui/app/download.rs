@@ -543,7 +543,7 @@ impl App {
                     }
                 }
                 self.state.is_resolving_playback = true;
-                if self.current_subject_provider() == ProviderKind::FourKHdHub
+                if self.current_subject_provider().is_hubcloud_provider()
                     || self.current_subject_provider() == ProviderKind::Addons
                     || self.current_subject_provider() == ProviderKind::Dramachi
                     || self.current_subject_provider().is_bdix()
